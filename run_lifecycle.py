@@ -12,9 +12,7 @@ from typing import Callable, Iterable
 class RunState(str, Enum):
     CREATED = "created"
     SCANNING = "scanning"
-    RECOVERING = "recovering"
-    EXTRACTING = "extracting"
-    ARCHIVING = "archiving"
+    PROCESSING = "processing"
     REPORTING = "reporting"
     FINALIZING = "finalizing"
     COMPLETED = "completed"
@@ -42,10 +40,8 @@ class RunSnapshot:
 _STAGE_RANK = {
     RunState.CREATED: 0,
     RunState.SCANNING: 1,
-    RunState.RECOVERING: 2,
-    RunState.EXTRACTING: 3,
-    RunState.ARCHIVING: 4,
-    RunState.REPORTING: 5,
+    RunState.PROCESSING: 2,
+    RunState.REPORTING: 3,
 }
 _TERMINAL_STATES = {RunState.COMPLETED, RunState.FAILED}
 _FINALIZER_MESSAGES = {

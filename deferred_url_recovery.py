@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections import OrderedDict, deque
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import threading
 from typing import Callable, Iterable
 
 from candidate_pipeline import DocumentCandidate
@@ -13,15 +13,174 @@ DEFAULT_URL_RECOVERY_MAX_WORKERS = 10
 DEFAULT_STRONG_PROVIDER_MAX_WORKERS = 4
 
 
-@dataclass(frozen=True)
+@dataclass
 class _RecoveryGroup:
     key: tuple[str, str]
-    candidates: tuple[DocumentCandidate, ...]
+    candidates: list[DocumentCandidate]
     strong_provider: bool
 
     @property
-    def first_sequence(self) -> int:
-        return self.candidates[0].sequence
+    def order(self) -> tuple[int, int, tuple[str, str]]:
+        return (0 if self.strong_provider else 1, self.candidates[0].sequence, self.key)
+
+
+def _is_strong_provider(candidate: DocumentCandidate) -> bool:
+    return bool(str(candidate.metadata.get("provider_family") or "").strip())
+
+
+def _group_key(candidate: DocumentCandidate) -> tuple[str, str]:
+    provider_group = str(candidate.identity.provider_group_key or "").strip()
+    if provider_group:
+        return ("provider", provider_group)
+    return ("document", candidate.identity.document_id)
+
+
+def _callback_failure(candidate: DocumentCandidate, reason_code: str) -> ExtractionOutcome:
+    return normalize_url_terminal_outcome(
+        candidate,
+        ExtractionOutcome(
+            candidate=candidate,
+            status="unresolved",
+            reason_code=reason_code,
+            message=reason_code,
+            artifact_path=candidate.source_path,
+        ),
+    )
+
+
+def _cancelled(candidate: DocumentCandidate) -> ExtractionOutcome:
+    return ExtractionOutcome(
+        candidate=candidate,
+        status="cancelled",
+        reason_code="STOP_REQUESTED",
+        message="STOP_REQUESTED",
+        artifact_path=candidate.source_path,
+    )
+
+
+class UrlRecoveryRun:
+    """一轮可持续追加的网页发票恢复。
+
+    候选随到随交；每个候选恰好产生一次 on_outcome 回调（在工作线程上，取消的在触发取消的线程上）。
+    同一供应商分组内串行，强供应商分组同时最多占用 max_strong_workers 个槽位并优先出队。
+    """
+
+    def __init__(
+        self,
+        *,
+        max_workers: int,
+        max_strong_workers: int,
+        stop_requested: Callable[[], bool],
+        recover_one: Callable[[DocumentCandidate], ExtractionOutcome],
+        on_outcome: Callable[[ExtractionOutcome], None],
+    ) -> None:
+        self._max_workers = max_workers
+        self._max_strong_workers = max_strong_workers
+        self._stop_requested = stop_requested
+        self._recover_one = recover_one
+        self._on_outcome = on_outcome
+        self._lock = threading.Lock()
+        self._settled = threading.Condition(self._lock)
+        self._queued: dict[tuple[str, str], _RecoveryGroup] = {}
+        self._active: dict[tuple[str, str], _RecoveryGroup] = {}
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="url-recovery"
+        )
+
+    def submit(self, candidates: Iterable[DocumentCandidate]) -> None:
+        with self._lock:
+            for candidate in sorted(tuple(candidates), key=lambda item: item.sequence):
+                key = _group_key(candidate)
+                group = self._queued.get(key)
+                if group is None:
+                    group = self._queued[key] = _RecoveryGroup(key, [], False)
+                group.candidates.append(candidate)
+                group.strong_provider = group.strong_provider or _is_strong_provider(candidate)
+        self._pump()
+
+    def _next_group(self) -> _RecoveryGroup | None:
+        if len(self._active) >= self._max_workers:
+            return None
+        strong_slots = self._max_strong_workers - sum(
+            int(group.strong_provider) for group in self._active.values()
+        )
+        eligible = [
+            group
+            for group in self._queued.values()
+            if group.key not in self._active
+            and (strong_slots > 0 or not group.strong_provider)
+        ]
+        return min(eligible, key=lambda group: group.order, default=None)
+
+    def _pump(self) -> None:
+        while True:
+            with self._settled:
+                if self._queued and self._stop_requested():
+                    stopped = [
+                        candidate
+                        for group in sorted(self._queued.values(), key=lambda item: item.order)
+                        for candidate in group.candidates
+                    ]
+                    self._queued.clear()
+                    group = None
+                else:
+                    stopped = []
+                    group = self._next_group()
+                    if group is not None:
+                        del self._queued[group.key]
+                        self._active[group.key] = group
+                self._settled.notify_all()
+            for candidate in stopped:
+                self._on_outcome(_cancelled(candidate))
+            if group is None:
+                return
+            try:
+                self._executor.submit(self._work, group)
+            except Exception:
+                self._finish(group, "URL_RECOVERY_GROUP_FAILED", group.candidates)
+
+    def _finish(self, group, reason_code="", unfinished=()) -> None:
+        for candidate in unfinished:
+            self._on_outcome(_callback_failure(candidate, reason_code))
+        with self._settled:
+            self._active.pop(group.key, None)
+            self._settled.notify_all()
+
+    def _work(self, group: _RecoveryGroup) -> None:
+        remaining = list(group.candidates)
+        try:
+            while remaining:
+                candidate = remaining[0]
+                if self._stop_requested():
+                    outcome = _cancelled(candidate)
+                else:
+                    try:
+                        outcome = self._recover_one(candidate)
+                    except Exception:
+                        outcome = _callback_failure(candidate, "URL_RECOVERY_CALLBACK_FAILED")
+                    if not isinstance(outcome, ExtractionOutcome):
+                        outcome = _callback_failure(
+                            candidate, "URL_RECOVERY_CALLBACK_INVALID_OUTCOME"
+                        )
+                    elif outcome.candidate.identity != candidate.identity:
+                        outcome = _callback_failure(candidate, "OUTCOME_IDENTITY_MISMATCH")
+                remaining.pop(0)
+                self._on_outcome(outcome)
+        finally:
+            self._finish(group, "URL_RECOVERY_GROUP_FAILED", remaining)
+            self._pump()
+
+    def close(self, on_wait: Callable[[], None] | None = None) -> None:
+        """等所有已提交的候选收尾后释放线程池；还有候选没收尾时每轮等待前调用一次 on_wait。"""
+        while True:
+            self._pump()
+            with self._settled:
+                if not self._queued and not self._active:
+                    break
+                self._settled.wait(timeout=0.1)
+            if on_wait is not None:
+                on_wait()
+        self._executor.shutdown(wait=True)
 
 
 class DeferredUrlRecoveryScheduler:
@@ -32,190 +191,36 @@ class DeferredUrlRecoveryScheduler:
         max_workers: int = DEFAULT_URL_RECOVERY_MAX_WORKERS,
         max_strong_workers: int = DEFAULT_STRONG_PROVIDER_MAX_WORKERS,
         stop_requested: Callable[[], bool] | None = None,
-        progress_callback: Callable[[int, int, int], None] | None = None,
     ) -> None:
         self._max_workers = max(1, int(max_workers))
         self._max_strong_workers = min(
             self._max_workers, max(1, int(max_strong_workers))
         )
         self._stop_requested = stop_requested or (lambda: False)
-        self._progress_callback = progress_callback
 
-    @staticmethod
-    def _is_strong_provider(candidate: DocumentCandidate) -> bool:
-        return bool(str(candidate.metadata.get("provider_family") or "").strip())
-
-    @classmethod
-    def _group_candidates(
-        cls, candidates: Iterable[DocumentCandidate]
-    ) -> list[_RecoveryGroup]:
-        ordered = sorted(tuple(candidates), key=lambda candidate: candidate.sequence)
-        grouped: OrderedDict[tuple[str, str], list[DocumentCandidate]] = OrderedDict()
-        for candidate in ordered:
-            provider_group = str(candidate.identity.provider_group_key or "").strip()
-            key = (
-                ("provider", provider_group)
-                if provider_group
-                else ("document", candidate.identity.document_id)
-            )
-            grouped.setdefault(key, []).append(candidate)
-
-        groups = [
-            _RecoveryGroup(
-                key=key,
-                candidates=tuple(group),
-                strong_provider=any(cls._is_strong_provider(item) for item in group),
-            )
-            for key, group in grouped.items()
-        ]
-        return sorted(
-            groups,
-            key=lambda group: (
-                0 if group.strong_provider else 1,
-                group.first_sequence,
-                group.key,
-            ),
-        )
-
-    @staticmethod
-    def _callback_failure(
-        candidate: DocumentCandidate, reason_code: str
-    ) -> ExtractionOutcome:
-        return normalize_url_terminal_outcome(
-            candidate,
-            ExtractionOutcome(
-                candidate=candidate,
-                status="unresolved",
-                reason_code=reason_code,
-                message=reason_code,
-                artifact_path=candidate.source_path,
-            ),
-        )
-
-    @staticmethod
-    def _cancelled(candidate: DocumentCandidate) -> ExtractionOutcome:
-        return ExtractionOutcome(
-            candidate=candidate,
-            status="cancelled",
-            reason_code="STOP_REQUESTED",
-            message="STOP_REQUESTED",
-            artifact_path=candidate.source_path,
-        )
-
-    def _recover_group(
+    def open(
         self,
-        group: _RecoveryGroup,
         recover_one: Callable[[DocumentCandidate], ExtractionOutcome],
-    ) -> list[ExtractionOutcome]:
-        outcomes = []
-        for candidate in group.candidates:
-            if self._stop_requested():
-                outcomes.append(self._cancelled(candidate))
-                continue
-            try:
-                outcome = recover_one(candidate)
-            except Exception:
-                outcome = self._callback_failure(
-                    candidate, "URL_RECOVERY_CALLBACK_FAILED"
-                )
-            if not isinstance(outcome, ExtractionOutcome):
-                outcome = self._callback_failure(
-                    candidate, "URL_RECOVERY_CALLBACK_INVALID_OUTCOME"
-                )
-            elif outcome.candidate.identity != candidate.identity:
-                outcome = self._callback_failure(
-                    candidate, "OUTCOME_IDENTITY_MISMATCH"
-                )
-            outcomes.append(outcome)
-        return outcomes
-
-    def _emit_progress(self, completed: int, total: int) -> None:
-        if self._progress_callback is None:
-            return
-        percent = 100 if total == 0 else min(100, max(0, int(completed * 100 / total)))
-        try:
-            self._progress_callback(completed, total, percent)
-        except Exception:
-            return
+        on_outcome: Callable[[ExtractionOutcome], None],
+    ) -> UrlRecoveryRun:
+        return UrlRecoveryRun(
+            max_workers=self._max_workers,
+            max_strong_workers=self._max_strong_workers,
+            stop_requested=self._stop_requested,
+            recover_one=recover_one,
+            on_outcome=on_outcome,
+        )
 
     def recover(
         self,
         candidates: Iterable[DocumentCandidate],
         recover_one: Callable[[DocumentCandidate], ExtractionOutcome],
-        *,
-        emit_progress: bool = True,
     ) -> list[ExtractionOutcome]:
-        groups = self._group_candidates(candidates)
-        candidate_count = sum(len(group.candidates) for group in groups)
-        if not groups:
-            if emit_progress:
-                self._emit_progress(0, 0)
-            return []
-
-        queued = deque(groups)
+        """恢复一批已知的候选并等全部收尾，按序号返回结果。"""
         outcomes: list[ExtractionOutcome] = []
-        completed = 0
-
-        def record(group_outcomes: Iterable[ExtractionOutcome]) -> None:
-            nonlocal completed
-            for outcome in group_outcomes:
-                outcomes.append(outcome)
-                completed += 1
-                if emit_progress:
-                    self._emit_progress(completed, candidate_count)
-
-        def cancel_queued() -> None:
-            while queued:
-                group = queued.popleft()
-                record(self._cancelled(candidate) for candidate in group.candidates)
-
-        with ThreadPoolExecutor(
-            max_workers=self._max_workers, thread_name_prefix="url-recovery"
-        ) as executor:
-            active: dict[Future[list[ExtractionOutcome]], _RecoveryGroup] = {}
-
-            def fill_slots() -> None:
-                if self._stop_requested():
-                    cancel_queued()
-                    return
-                while queued and len(active) < self._max_workers:
-                    active_strong = sum(
-                        int(group.strong_provider) for group in active.values()
-                    )
-                    group = None
-                    if active_strong < self._max_strong_workers:
-                        group = queued.popleft()
-                    else:
-                        for index, candidate_group in enumerate(queued):
-                            if not candidate_group.strong_provider:
-                                group = candidate_group
-                                del queued[index]
-                                break
-                    if group is None:
-                        break
-                    if self._stop_requested():
-                        record(self._cancelled(item) for item in group.candidates)
-                        cancel_queued()
-                        return
-                    active[executor.submit(self._recover_group, group, recover_one)] = group
-
-            fill_slots()
-            while active:
-                finished, _pending = wait(tuple(active), return_when=FIRST_COMPLETED)
-                for future in sorted(
-                    finished, key=lambda item: active[item].first_sequence
-                ):
-                    group = active.pop(future)
-                    try:
-                        group_outcomes = future.result()
-                    except Exception:
-                        group_outcomes = [
-                            self._callback_failure(
-                                candidate, "URL_RECOVERY_GROUP_FAILED"
-                            )
-                            for candidate in group.candidates
-                        ]
-                    record(group_outcomes)
-                fill_slots()
-
+        run = self.open(recover_one, outcomes.append)
+        try:
+            run.submit(candidates)
+        finally:
+            run.close()
         return sorted(outcomes, key=lambda outcome: outcome.candidate.sequence)

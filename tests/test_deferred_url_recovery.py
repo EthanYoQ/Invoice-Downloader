@@ -191,46 +191,6 @@ def test_scheduler_stop_cancels_groups_not_started_with_deterministic_outcomes()
     assert outcomes[1].reason_code == "STOP_REQUESTED"
 
 
-def test_scheduler_progress_runs_on_owner_thread_once_per_candidate_and_retry_can_be_silent():
-    owner_thread = threading.get_ident()
-    worker_threads = set()
-    progress = []
-    candidates = [_candidate(index) for index in range(3)]
-
-    def recover_one(candidate):
-        worker_threads.add(threading.get_ident())
-        return ExtractionOutcome.resolved(candidate, {})
-
-    scheduler = DeferredUrlRecoveryScheduler(
-        max_workers=3,
-        progress_callback=lambda completed, total, percent: progress.append(
-            (threading.get_ident(), completed, total, percent)
-        ),
-    )
-    scheduler.recover(candidates, recover_one)
-    scheduler.recover(candidates, recover_one, emit_progress=False)
-
-    assert worker_threads and owner_thread not in worker_threads
-    assert [event[1:] for event in progress] == [
-        (1, 3, 33),
-        (2, 3, 66),
-        (3, 3, 100),
-    ]
-    assert {event[0] for event in progress} == {owner_thread}
-
-
-def test_scheduler_reports_completion_when_there_is_nothing_to_recover():
-    progress = []
-    scheduler = DeferredUrlRecoveryScheduler(
-        progress_callback=lambda completed, total, percent: progress.append(
-            (completed, total, percent)
-        ),
-    )
-
-    assert scheduler.recover([], lambda _candidate: pytest.fail("nothing to recover")) == []
-    assert progress == [(0, 0, 100)]
-
-
 def test_scheduler_converts_callback_exception_without_losing_candidate():
     generic = _candidate(0)
     provider = _candidate(1, provider_group="provider", provider_family="provider")

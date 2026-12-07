@@ -14,11 +14,9 @@ from run_progress import Phase
 from run_state_store import RunStateStore
 
 
+# 处理段的进度由流水线自己按邮件上报，这里只负责顺序阶段的起点。
 _STAGE_PHASES = {
     RunState.SCANNING: Phase.CONNECT,
-    RunState.RECOVERING: Phase.DOWNLOAD,
-    RunState.EXTRACTING: Phase.EXTRACT,
-    RunState.ARCHIVING: Phase.RECOVER_URLS,
     RunState.REPORTING: Phase.REPORT,
 }
 
@@ -51,7 +49,6 @@ class RunResult:
     state: RunState
     cancelled: bool = False
     email_count: int = 0
-    candidate_count: int = 0
     outcome_count: int = 0
     archive_report: Any = None
     reason_code: str = ""
@@ -64,9 +61,7 @@ class RunDependencies:
     __slots__ = (
         "connect",
         "scan",
-        "candidate",
-        "extract",
-        "archive",
+        "process",
         "report_service",
         "cancel_requested",
         "secrets",
@@ -82,9 +77,7 @@ class RunDependencies:
         *,
         connect: Callable[[RunRequest], Any],
         scan: Callable[[Any, RunRequest], Any] | None = None,
-        candidate: Callable[[Any, RunRequest], Any] | None = None,
-        extract: Callable[[Any, RunRequest], Any] | None = None,
-        archive: Callable[[Any, RunRequest], Any] | None = None,
+        process: Callable[[Any, Any, RunRequest], Any] | None = None,
         report_service: ReportService | None = None,
         cancel_requested: Callable[[], bool] | None = None,
         secrets: Any = None,
@@ -96,10 +89,10 @@ class RunDependencies:
     ):
         self.connect = connect
         self.scan = scan or (lambda _session, _request: [])
-        self.candidate = candidate or (lambda values, _request: values)
-        self.extract = extract or (lambda values, _request: values)
-        self.archive = archive or (
-            lambda _values, _request: type(
+        # process(session, emails, request) 把邮件下载、识别、网页发票恢复和归档作为一条流水线跑完，
+        # 返回归档报告；在主文档处理完之前被停止时返回 None。
+        self.process = process or (
+            lambda _session, _emails, _request: type(
                 "EmptyArchiveReport", (), {"can_complete": True, "archived_count": 0}
             )()
         )
@@ -155,7 +148,8 @@ class RunCoordinator:
 
     def _stage(self, handle: RunHandle, state: RunState, **payload: Any) -> None:
         handle.advance(state)
-        self._report(_STAGE_PHASES[state])
+        if state in _STAGE_PHASES:
+            self._report(_STAGE_PHASES[state])
         callback = self._dependencies.stage_callback
         if callback is not None:
             try:
@@ -238,8 +232,6 @@ class RunCoordinator:
             self._state.update(run_state="running", status_text="正在初始化任务...")
             cancelled = self._cancelled()
             emails: Any = []
-            candidates: Any = []
-            outcomes: Any = []
             archive_report = None
             try:
                 if not cancelled:
@@ -256,35 +248,22 @@ class RunCoordinator:
                     email_count = 0
 
                 if not cancelled and email_count:
-                    self._stage(acquired_handle, RunState.RECOVERING, emails=email_count)
-                    candidates = self._dependencies.candidate(emails, request)
-                    candidate_count = self._count(candidates)
+                    self._stage(acquired_handle, RunState.PROCESSING, emails=email_count)
+                    archive_report = self._dependencies.process(session, emails, request)
                     cancelled = self._cancelled()
-                else:
-                    candidate_count = 0
-
-                if not cancelled and email_count:
-                    self._stage(acquired_handle, RunState.EXTRACTING, candidates=candidate_count)
-                    outcomes = self._dependencies.extract(candidates, request)
-                    outcome_count = self._count(outcomes)
-                    cancelled = self._cancelled()
-                else:
-                    outcome_count = 0
-
-                if not cancelled and email_count:
-                    self._stage(acquired_handle, RunState.ARCHIVING, outcomes=outcome_count)
-                    archive_report = self._dependencies.archive(outcomes, request)
-                    if not bool(getattr(archive_report, "can_complete", False)):
+                    if archive_report is None and not cancelled:
                         raise ArchiveIncompleteError("ARCHIVE_INCOMPLETE")
-                    cancelled = self._cancelled()
+                    if archive_report is not None and not bool(
+                        getattr(archive_report, "can_complete", False)
+                    ):
+                        raise ArchiveIncompleteError("ARCHIVE_INCOMPLETE")
 
                 result = RunResult(
                     run_id=request.run_id,
                     state=acquired_handle.state,
                     cancelled=cancelled,
                     email_count=email_count,
-                    candidate_count=candidate_count,
-                    outcome_count=outcome_count,
+                    outcome_count=int(getattr(archive_report, "terminal_count", 0) or 0),
                     archive_report=archive_report,
                 )
             except Exception as exc:
