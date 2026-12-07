@@ -1863,6 +1863,8 @@ class ProviderUrlRecoveryTests(unittest.TestCase):
         self.assertTrue(result["pdf_path"].endswith(".pdf"))
         self.assertEqual(requested.count(("GET", shortlink)), 1)
         self.assertNotIn(("GET", "https://inv.jss.com.cn/nuonuo.ofd"), requested)
+        self.assertEqual(converter.timing["request_count"], len(requested))
+        self.assertEqual(converter.timing["backoff_ms"], 0.0)
 
 
     def _jdcloud_recovery_under_budget(self, transport, budget_seconds):

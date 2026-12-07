@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -126,6 +127,9 @@ class PDFConverter:
         self.deadline = deadline
         self._budget_exhausted = False
         self._browser_fetch_pool = None
+        # 子进程把它并进结果的 timing_ms，真实运行里能分清时间花在请求、退避还是浏览器上。
+        self.timing = {"request_count": 0, "request_ms": 0.0, "backoff_ms": 0.0}
+        self._timing_lock = threading.Lock()
         self.generic_timeout_ms = max(
             8000, min(int(timeout_ms or 0) or 30000, GENERIC_NAVIGATION_TIMEOUT_MS)
         )
@@ -154,6 +158,21 @@ class PDFConverter:
         if self.deadline is not None and time.monotonic() + reserve >= self.deadline:
             self._budget_exhausted = True
         return self._budget_exhausted
+
+    def _timed_transport_request(self, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return self.pinned_transport.request(*args, **kwargs)
+        finally:
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            with self._timing_lock:
+                self.timing["request_count"] += 1
+                self.timing["request_ms"] += elapsed_ms
+
+    def _backoff(self, seconds):
+        time.sleep(seconds)
+        with self._timing_lock:
+            self.timing["backoff_ms"] += seconds * 1000.0
 
     def _request_timeout(self, cap):
         remaining = self._budget_seconds(cap)
@@ -471,7 +490,7 @@ class PDFConverter:
                     current, fpyun_redirect_stage
                 )
             )
-            response = self.pinned_transport.request(
+            response = self._timed_transport_request(
                 session,
                 request_method,
                 current,
@@ -658,7 +677,7 @@ class PDFConverter:
         max_response_bytes = snapshot["max_response_bytes"]
 
         for redirect_count in range(11):
-            response = self.pinned_transport.request(
+            response = self._timed_transport_request(
                 self._browser_http_session,
                 method,
                 current,
@@ -1453,7 +1472,7 @@ class PDFConverter:
             if self._deadline_reached(reserve=delay + MIN_REQUEST_SECONDS):
                 break
             if delay > 0:
-                time.sleep(delay)
+                self._backoff(delay)
         return [], logs
 
     def _probe_nuonuo_scan_invoice_artifacts(self, session, url, artifact_prefix):
@@ -1553,7 +1572,7 @@ class PDFConverter:
             if self._deadline_reached(reserve=delay + MIN_REQUEST_SECONDS):
                 break
             if delay > 0:
-                time.sleep(delay)
+                self._backoff(delay)
         return [], logs
 
     def _capture_direct_invoice_response_artifact(self, response, artifact_prefix, artifact_index, source_url):

@@ -332,7 +332,10 @@ def test_bounded_client_preserves_explicit_failure_metadata(tmp_path, status):
     }
     _install_result_writer(client, lambda _result_path: [expected])
 
-    assert _provider_call(client) == [expected]
+    [record] = _provider_call(client)
+    assert {key: record[key] for key in expected} == expected
+    assert record["timing_ms"]["budget_seconds"] == 60.0
+    assert record["timing_ms"]["worker_wall_ms"] >= 0
 
 
 def test_bounded_client_keeps_pdf_converter_path_output_for_failed_worker(tmp_path):

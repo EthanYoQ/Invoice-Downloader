@@ -520,3 +520,20 @@ def test_links_retained_at_the_entry_gate_still_leave_a_triage_trace(tmp_path):
         "reason_code": "B_URL_NOISE_HOST_RETAINED",
         "elapsed_ms": 0.0,
     }
+
+
+def test_worker_timing_breakdown_survives_into_the_persisted_url_trace(tmp_path):
+    from url_trace_sanitizer import sanitize_url_trace_record
+
+    timing = {"request_count": 5, "request_ms": 1500.0, "backoff_ms": 0.0, "worker_wall_ms": 2600.0}
+    browser = RecordingBrowser(
+        {"status": "downloaded", "pdf_path": str(tmp_path / "a.pdf"), "timing_ms": timing}
+    )
+    recovery, _transport, _browser = _recovery(tmp_path, browser=browser)
+
+    result = _run(recovery, "https://fpkj.vpiaotong.com/tp/abc")
+    persisted = sanitize_url_trace_record(
+        {"document_id": "d", "source_path": "https://fpkj.vpiaotong.com/tp/abc", "url_triage": result["url_triage"]}
+    )
+
+    assert persisted["url_triage"]["timing"] == timing

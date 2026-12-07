@@ -97,5 +97,12 @@ def run_url_recovery_job(job_path: str) -> int:
             return_metadata=True,
             candidate_info=payload.get("candidate_info") or {},
         )
+    timing = {
+        key: round(value, 1) if isinstance(value, float) else value
+        for key, value in dict(getattr(converter, "timing", {}) or {}).items()
+    }
+    for item in result:
+        if isinstance(item, dict):
+            item["timing_ms"] = {**dict(item.get("timing_ms") or {}), **timing}
     atomic_write_json(Path(payload["result_path"]), {"result": result})
     return 0

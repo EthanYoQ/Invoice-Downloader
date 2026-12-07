@@ -125,6 +125,13 @@ class TriagedUrlRecovery:
             result = self._probe_and_route(verdict.target_url, source_url, subject, email_id, info, triage)
         triage["elapsed_ms"] = round((self._now() - started) * 1000.0, 1)
         triage["verdict"] = str(result.get("status") or "")
+        timing = {
+            key: value
+            for key, value in dict(result.get("timing_ms") or {}).items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        }
+        if timing:
+            triage["timing"] = timing
         result["url_triage"] = triage
         if return_metadata:
             return [result]
