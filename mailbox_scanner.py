@@ -149,7 +149,9 @@ class MailboxScanner:
         candidates = []
         done = 0
         for chunk in self._chunks(uids, self.internaldate_batch_size):
-            response = self._uid_fetch_with_retry(chunk, self.INTERNALDATE_QUERY, "internaldate")
+            response = self._uid_fetch_with_retry(
+                chunk, self.INTERNALDATE_QUERY, "internaldate", compress=True
+            )
             internal = self._parse_internal_dates(response, set(chunk)) if response is not None else {}
             for uid in chunk:
                 received = internal.get(uid)
@@ -276,8 +278,25 @@ class MailboxScanner:
             return normalized
         return f"(UID {inner})"
 
-    def _uid_fetch_with_retry(self, uids: list[bytes], query: str, purpose: str):
-        uid_set = b",".join(uids)
+    @staticmethod
+    def _uid_set(uids: list[bytes]) -> bytes:
+        # 连续 UID 压成 a:b 区间，避免上千个 UID 拼出超长命令行被服务器拒绝。
+        numbers = sorted({int(uid) for uid in uids})
+        parts = []
+        start = previous = numbers[0]
+        for number in numbers[1:]:
+            if number == previous + 1:
+                previous = number
+                continue
+            parts.append(f"{start}:{previous}" if previous > start else str(start))
+            start = previous = number
+        parts.append(f"{start}:{previous}" if previous > start else str(start))
+        return ",".join(parts).encode("ascii")
+
+    def _uid_fetch_with_retry(
+        self, uids: list[bytes], query: str, purpose: str, *, compress: bool = False
+    ):
+        uid_set = self._uid_set(uids) if compress else b",".join(uids)
         last_error_type = "malformed_response"
         for _attempt in range(1, self.max_attempts + 1):
             try:

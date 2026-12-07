@@ -281,3 +281,15 @@ def test_failing_progress_reporter_never_aborts_the_run(tmp_path: Path):
 
 def test_scan_phase_advances_percent_without_exposing_internal_counts():
     assert phase_progress(Phase.SCAN, 5, 10) == (7, "正在筛选日期范围内的邮件")
+
+
+def test_running_snapshot_text_follows_latest_phase_even_if_legacy_sync_writes_stale_text():
+    store = RunStateStore()
+    store.reset("run", run_state="running")
+    store.report_phase(Phase.RECOVER_URLS, 0, 5)
+    store.update(status_text="正在识别发票（9/9）")
+
+    assert store.frontend_snapshot()["status_text"] == "正在获取网页发票（0/5）"
+
+    store.update(stop_requested=True, status_text="正在安全停止...")
+    assert store.frontend_snapshot()["status_text"] == "正在安全停止..."
