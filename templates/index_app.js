@@ -745,7 +745,8 @@ function tally(results) {
     };
 }
 const readableReason = (item) => /^[A-Z0-9_]+$/.test(String(item.reason || "")) ? safeText(item.status, "") : safeText(item.reason, safeText(item.status, ""));
-const itemLabel = (item) => { const a = money(item.amount); return a && a !== "---" ? `${safeText(item.merchant, "")} ${a}` : safeText(item.merchant, safeText(item.name, "")); };
+const hasAmount = (a) => !!a && a !== "---" && Number(String(a).replace(/[^\d.]/g, "")) > 0;
+const itemLabel = (item) => { const a = money(item.amount); return hasAmount(a) ? `${safeText(item.merchant, "")} ${a}` : safeText(item.merchant, safeText(item.name, "")); };
 function failLine(text) {
     if (/邮箱/.test(text)) return "检查邮箱和网络后重新拉取";
     if (/GLM|API/.test(text)) return "检查 API Key 后重新拉取";
