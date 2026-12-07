@@ -48,14 +48,14 @@ def test_store_exposes_phase_counts_and_elapsed_time(monkeypatch):
     store = RunStateStore()
     store.reset("run", run_state="running")
 
-    store.report_phase(Phase.SCAN, 3, 10)
+    store.report_phase(Phase.DOWNLOAD, 3, 10)
     running = store.frontend_snapshot()
     store.terminalize("completed", status_text="处理完成")
     finished = store.frontend_snapshot()
 
-    assert running["phase"] == "SCAN"
+    assert running["phase"] == "DOWNLOAD"
     assert (running["phase_done"], running["phase_total"]) == (3, 10)
-    assert running["status_text"] == "正在筛选日期范围内的邮件（3/10）"
+    assert running["status_text"] == "正在下载邮件（3/10）"
     assert running["elapsed_seconds"] == 7.5
     assert finished["elapsed_seconds"] == 12.0
     assert finished["progress"] == 100
@@ -277,3 +277,7 @@ def test_failing_progress_reporter_never_aborts_the_run(tmp_path: Path):
     snapshot = store.snapshot()
     assert snapshot["run_state"] == "completed"
     assert snapshot["progress"] == 100
+
+
+def test_scan_phase_advances_percent_without_exposing_internal_counts():
+    assert phase_progress(Phase.SCAN, 5, 10) == (7, "正在筛选日期范围内的邮件")
