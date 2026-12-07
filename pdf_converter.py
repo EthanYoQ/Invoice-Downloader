@@ -5,7 +5,9 @@ import logging
 import os
 import re
 import shutil
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, parse_qsl, quote, urljoin, urlparse
 
 import fitz  # PyMuPDF
@@ -56,6 +58,16 @@ from url_security import PublicUrlPolicy, PublicUrlPolicyError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
+URL_RECOVERY_DEADLINE_REASON = "URL_RECOVERY_DEADLINE_EXCEEDED"
+MIN_REQUEST_SECONDS = 0.5
+BROWSER_FETCH_WORKERS = 8
+BROWSER_FETCH_POLL_MS = 5
+
+
+class RecoveryDeadlineExceeded(RuntimeError):
+    def __init__(self):
+        super().__init__("URL recovery budget exhausted")
+
 
 class PDFConverter:
     DIRECT_INVOICE_ALLOWED_HOST_PORTS = frozenset(
@@ -104,9 +116,14 @@ class PDFConverter:
         timeout_ms=30000,
         url_policy=None,
         pinned_transport=None,
+        deadline=None,
     ):
         self.staging_dir = os.path.abspath(staging_dir)
         self.timeout_ms = timeout_ms
+        # time.monotonic() 截止时刻，由子进程按外层预算设置；None 表示不限。
+        self.deadline = deadline
+        self._budget_exhausted = False
+        self._browser_fetch_pool = None
         self.generic_timeout_ms = max(
             8000, min(int(timeout_ms or 0) or 30000, GENERIC_NAVIGATION_TIMEOUT_MS)
         )
@@ -125,6 +142,23 @@ class PDFConverter:
         self._browser_page_effective_urls = {}
         self._browser_global_compromise = None
         self._browser_policy_rejections = []
+
+    def _budget_seconds(self, cap):
+        if self.deadline is None:
+            return cap
+        return max(0.0, min(cap, self.deadline - time.monotonic()))
+
+    def _deadline_reached(self, reserve=0.0):
+        if self.deadline is not None and time.monotonic() + reserve >= self.deadline:
+            self._budget_exhausted = True
+        return self._budget_exhausted
+
+    def _request_timeout(self, cap):
+        remaining = self._budget_seconds(cap)
+        if remaining < MIN_REQUEST_SECONDS:
+            self._budget_exhausted = True
+            raise RecoveryDeadlineExceeded()
+        return remaining
 
     @staticmethod
     def _elapsed_ms(started_at):
@@ -444,7 +478,7 @@ class PDFConverter:
                 json=request_kwargs.get("json"),
                 files=request_kwargs.get("files"),
                 params=request_kwargs.get("params"),
-                timeout=timeout,
+                timeout=self._request_timeout(timeout),
                 suppress_auth=suppress_auth,
                 max_response_bytes=max_response_bytes,
                 allow_direct_source_fallback=current_allows_direct_source,
@@ -603,13 +637,23 @@ class PDFConverter:
         except Exception:
             return False
 
-    def _browser_pinned_response(self, request, initial_target):
-        method = str(getattr(request, "method", "GET") or "GET").upper()
-        headers = self._browser_request_headers(request)
-        body = getattr(request, "post_data_buffer", None)
+    def _browser_request_snapshot(self, request):
+        return {
+            "method": str(getattr(request, "method", "GET") or "GET").upper(),
+            "headers": self._browser_request_headers(request),
+            "body": getattr(request, "post_data_buffer", None),
+            "is_navigation": self._browser_is_navigation_request(request),
+            "max_response_bytes": self._browser_response_limit(request),
+        }
+
+    def _browser_pinned_response(self, snapshot, initial_target):
+        # 只做 HTTP 和重定向校验，不碰 Playwright 对象，可以在线程池里跑。
+        method = snapshot["method"]
+        headers = snapshot["headers"]
+        body = snapshot["body"]
         current = initial_target
         suppress_auth = False
-        max_response_bytes = self._browser_response_limit(request)
+        max_response_bytes = snapshot["max_response_bytes"]
 
         for redirect_count in range(11):
             response = self.pinned_transport.request(
@@ -618,7 +662,7 @@ class PDFConverter:
                 current,
                 headers=headers,
                 body=body,
-                timeout=max(1, self.timeout_ms / 1000.0),
+                timeout=self._request_timeout(max(1, self.timeout_ms / 1000.0)),
                 suppress_auth=suppress_auth,
                 decode_content=True,
                 max_response_bytes=max_response_bytes,
@@ -633,7 +677,7 @@ class PDFConverter:
             next_target = self.url_policy.resolve_redirect(current, location)
             next_method = self._redirect_method(method, status)
             if (
-                self._browser_is_navigation_request(request)
+                snapshot["is_navigation"]
                 and method == "GET"
                 and next_method == "GET"
             ):
@@ -668,16 +712,17 @@ class PDFConverter:
     def _guard_browser_request(self, route, request):
         page = self._page_from_request(request)
         try:
-            validated = self.url_policy.validate(request.url)
             request_key = self._browser_request_key(request)
-            self._browser_request_contexts[request_key] = validated
             if self._browser_http_session is None:
                 raise PublicUrlPolicyError(
                     request.url, "browser pinned transport session is unavailable"
                 )
-            response, effective_target, browser_redirect = self._browser_pinned_response(
-                request, validated
+            validated, response, effective_target, browser_redirect = (
+                self._fetch_for_browser(
+                    page, request.url, self._browser_request_snapshot(request)
+                )
             )
+            self._browser_request_contexts[request_key] = validated
             self._browser_effective_request_contexts[request_key] = effective_target
             main_navigation = self._browser_is_main_navigation(request, page)
             if browser_redirect is not None:
@@ -724,6 +769,36 @@ class PDFConverter:
             logging.warning("%s", exc)
             route.abort("blockedbyclient")
             return
+
+    def _browser_validated_fetch(self, url, snapshot):
+        validated = self.url_policy.validate(url)
+        return (validated, *self._browser_pinned_response(snapshot, validated))
+
+    def _fetch_for_browser(self, page, url, snapshot):
+        # 同步 Playwright 的每个路由回调各跑在一个 greenlet 里。地址校验和 HTTP 放到线程池，
+        # 回调用 wait_for_timeout 把控制权让回事件循环，其他子资源的回调就能同时进行。
+        # 每个请求仍先过公网校验、再走 DNS 固定连接，fulfill 仍在回调里完成，安全约束不变。
+        if page is None:
+            return self._browser_validated_fetch(url, snapshot)
+        if self._browser_fetch_pool is None:
+            self._browser_fetch_pool = ThreadPoolExecutor(
+                max_workers=BROWSER_FETCH_WORKERS,
+                thread_name_prefix="browser-fetch",
+            )
+        future = self._browser_fetch_pool.submit(
+            self._browser_validated_fetch, url, snapshot
+        )
+        while not future.done():
+            try:
+                page.wait_for_timeout(BROWSER_FETCH_POLL_MS)
+            except Exception:
+                break
+        return future.result()
+
+    def _close_browser_fetch_pool(self):
+        pool, self._browser_fetch_pool = self._browser_fetch_pool, None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     @staticmethod
     def _browser_request_key(request):
@@ -838,13 +913,10 @@ class PDFConverter:
             id(page), str(getattr(page, "url", "") or "")
         )
 
-    def _wait_for_browser_redirects(self, page, timeout_ms):
+    def _wait_for_browser_redirects(self, page, deadline):
         wait_for_url = getattr(page, "wait_for_url", None)
         if not callable(wait_for_url):
             return
-        import time
-
-        deadline = time.monotonic() + max(0.001, timeout_ms / 1000.0)
         while True:
             target_url = self._browser_page_redirect_targets.get(id(page))
             if not target_url:
@@ -877,11 +949,17 @@ class PDFConverter:
             listening = True
         except Exception:
             pass
+        navigation_seconds = self._budget_seconds(timeout_ms / 1000.0)
+        if navigation_seconds < MIN_REQUEST_SECONDS:
+            raise PlaywrightTimeoutError("URL recovery budget exhausted before navigation")
+        navigation_deadline = time.monotonic() + navigation_seconds
         try:
             response = page.goto(
-                validated.url, timeout=timeout_ms, wait_until="domcontentloaded"
+                validated.url,
+                timeout=int(navigation_seconds * 1000),
+                wait_until="domcontentloaded",
             )
-            self._wait_for_browser_redirects(page, timeout_ms)
+            self._wait_for_browser_redirects(page, navigation_deadline)
             if navigation_responses:
                 response = navigation_responses[-1]
             if response:
@@ -1366,11 +1444,14 @@ class PDFConverter:
             transport_only = bool(attempt_logs) and all(
                 item.get("kind") == "direct_probe_error" for item in attempt_logs
             )
+            delay = 0.0
             if not transport_only:
                 delay_index = min(attempt, len(retry_delays) - 1)
                 delay = float(retry_delays[delay_index]) if retry_delays else 0.0
-                if delay > 0:
-                    __import__("time").sleep(delay)
+            if self._deadline_reached(reserve=delay + MIN_REQUEST_SECONDS):
+                break
+            if delay > 0:
+                time.sleep(delay)
         return [], logs
 
     def _probe_nuonuo_scan_invoice_artifacts(self, session, url, artifact_prefix):
@@ -1467,8 +1548,10 @@ class PDFConverter:
                 continue
             delay_index = min(attempt, len(retry_delays) - 1)
             delay = float(retry_delays[delay_index]) if retry_delays else 0.0
+            if self._deadline_reached(reserve=delay + MIN_REQUEST_SECONDS):
+                break
             if delay > 0:
-                __import__("time").sleep(delay)
+                time.sleep(delay)
         return [], logs
 
     def _capture_direct_invoice_response_artifact(self, response, artifact_prefix, artifact_index, source_url):
@@ -1879,6 +1962,7 @@ class PDFConverter:
                                 page.close()
                 finally:
                     browser.close()
+                    self._close_browser_fetch_pool()
 
         selected_artifact, select_reason = self._select_baiwang_recovery_result(artifacts, expected_fields)
         recovery_meta["timing_ms"] = {"total_ms": self._elapsed_ms(recovery_started_at)}
@@ -1919,6 +2003,8 @@ class PDFConverter:
             recovery_meta["reason_code"] = "BAIWANG_RECOVERED_PDF_ENTITY_MISMATCH"
         elif select_reason == "no_valid_pdf":
             recovery_meta["reason_code"] = "BAIWANG_NO_VALID_PDF_RECOVERED"
+        if self._deadline_reached():
+            recovery_meta["reason_code"] = URL_RECOVERY_DEADLINE_REASON
         return recovery_meta
 
     def _recover_direct_invoice_group(self, candidate_urls, subject, email_id, email_staging_path, candidate_info):
@@ -2037,7 +2123,11 @@ class PDFConverter:
                 }
                 for artifact in artifacts
             ]
-            recovery_meta["reason_code"] = f"DIRECT_INVOICE_{select_reason.upper()}"
+            recovery_meta["reason_code"] = (
+                URL_RECOVERY_DEADLINE_REASON
+                if self._deadline_reached()
+                else f"DIRECT_INVOICE_{select_reason.upper()}"
+            )
             recovery_meta["failure_stage"] = "provider_recovery"
             return recovery_meta
 
@@ -2172,6 +2262,7 @@ class PDFConverter:
                                 page.close()
                 finally:
                     browser.close()
+                    self._close_browser_fetch_pool()
 
         selected_artifact, select_reason = self._select_direct_invoice_recovery_result(artifacts, expected_fields)
         recovery_meta["timing_ms"] = {"total_ms": self._elapsed_ms(recovery_started_at)}
@@ -2213,7 +2304,11 @@ class PDFConverter:
             "xml_only_no_pdf": "DIRECT_INVOICE_XML_ONLY_NO_PDF",
             "no_valid_pdf": "DIRECT_INVOICE_NO_VALID_PDF_RECOVERED",
         }
-        recovery_meta["reason_code"] = reason_map.get(select_reason, "DIRECT_INVOICE_PROVIDER_RECOVERY_FAILED")
+        recovery_meta["reason_code"] = (
+            URL_RECOVERY_DEADLINE_REASON
+            if self._deadline_reached()
+            else reason_map.get(select_reason, "DIRECT_INVOICE_PROVIDER_RECOVERY_FAILED")
+        )
         recovery_meta["failure_stage"] = "provider_recovery"
         return recovery_meta
 
@@ -2409,6 +2504,7 @@ class PDFConverter:
                         page.close()
 
             browser.close()
+            self._close_browser_fetch_pool()
 
         if return_metadata:
             return downloaded_items

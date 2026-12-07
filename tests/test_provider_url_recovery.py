@@ -1,6 +1,8 @@
 import json
 from io import BytesIO
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -1861,6 +1863,141 @@ class ProviderUrlRecoveryTests(unittest.TestCase):
         self.assertTrue(result["pdf_path"].endswith(".pdf"))
         self.assertEqual(requested.count(("GET", shortlink)), 1)
         self.assertNotIn(("GET", "https://inv.jss.com.cn/nuonuo.ofd"), requested)
+
+
+    def _jdcloud_recovery_under_budget(self, transport, budget_seconds):
+        url = "https://eicore-invoice-25.s3.cn-north-1.jdcloud-oss.com/digital-invoice/a.pdf"
+        converter = PDFConverter(
+            staging_dir=tempfile.mkdtemp(),
+            url_policy=public_test_policy(),
+            pinned_transport=transport,
+            deadline=time.monotonic() + budget_seconds,
+        )
+        started = time.monotonic()
+        result = converter.process_invoice_links(
+            url,
+            "发票",
+            "1",
+            return_metadata=True,
+            candidate_info={"provider_family": "jdcloud_direct_invoice", "source_url": url},
+        )[0]
+        return result, time.monotonic() - started
+
+    def test_direct_recovery_ends_inside_budget_with_retryable_deadline_reason(self):
+        class HangingTransport:
+            def __init__(self):
+                self.timeouts = []
+
+            def request(self, session, method, target, **kwargs):
+                self.timeouts.append(kwargs["timeout"])
+                time.sleep(kwargs["timeout"])
+                raise OSError("connect timed out")
+
+        transport = HangingTransport()
+        result, elapsed = self._jdcloud_recovery_under_budget(transport, budget_seconds=1.0)
+
+        self.assertEqual(result["reason_code"], "URL_RECOVERY_DEADLINE_EXCEEDED")
+        self.assertLess(elapsed, 1.5)
+        self.assertTrue(transport.timeouts)
+        self.assertTrue(all(timeout <= 1.0 for timeout in transport.timeouts))
+
+    def test_direct_retry_backoff_never_outlives_budget(self):
+        class HtmlTransport:
+            def request(self, session, method, target, **kwargs):
+                return FakePinnedResponse(
+                    target.url,
+                    headers={"Content-Type": "text/html"},
+                    content=b"<html>not ready</html>",
+                )
+
+        result, elapsed = self._jdcloud_recovery_under_budget(HtmlTransport(), budget_seconds=1.0)
+
+        self.assertEqual(result["reason_code"], "URL_RECOVERY_DEADLINE_EXCEEDED")
+        self.assertLess(elapsed, 1.5)
+
+    def _load_page_with_subresources(self, scripts, slow_seconds, hang_url=None, timeout_ms=10000):
+        page_url = "https://platform-proof.example/invoice"
+        release = threading.Event()
+        lock = threading.Lock()
+        concurrency = {"now": 0, "max": 0}
+        html = "<html><body>" + "".join(f"<script src='{url}'></script>" for url in scripts)
+        if hang_url:
+            html += f"<script src='{hang_url}'></script>"
+        html += "</body></html>"
+
+        class SlowTransport:
+            def request(self, session, method, target, **kwargs):
+                with lock:
+                    concurrency["now"] += 1
+                    concurrency["max"] = max(concurrency["max"], concurrency["now"])
+                try:
+                    if target.url == page_url:
+                        return FakePinnedResponse(
+                            page_url,
+                            headers={"Content-Type": "text/html; charset=utf-8"},
+                            content=html.encode("utf-8"),
+                        )
+                    if target.url == hang_url:
+                        release.wait(kwargs["timeout"])
+                        raise OSError("subresource never answered")
+                    time.sleep(slow_seconds)
+                    return FakePinnedResponse(
+                        target.url,
+                        headers={"Content-Type": "application/javascript"},
+                        content=b"window.loaded = (window.loaded || 0) + 1;",
+                    )
+                finally:
+                    with lock:
+                        concurrency["now"] -= 1
+
+        converter = PDFConverter(
+            staging_dir=tempfile.mkdtemp(),
+            timeout_ms=30000,
+            url_policy=public_test_policy(),
+            pinned_transport=SlowTransport(),
+        )
+        outcome = {}
+        with pdf_converter.sync_playwright() as playwright:
+            try:
+                browser = converter._launch_chromium_browser(playwright, "slow subresource regression")
+            except RuntimeError:
+                self.skipTest("no production-supported Chrome or Edge is installed")
+            context = converter._new_browser_context(browser)
+            page = context.new_page()
+            started = time.monotonic()
+            try:
+                converter._goto_public_page(page, page_url, timeout_ms)
+                outcome["loaded"] = page.evaluate("window.loaded || 0")
+            except pdf_converter.PlaywrightTimeoutError:
+                outcome["timed_out"] = True
+            finally:
+                outcome["elapsed"] = time.monotonic() - started
+                release.set()
+                context.close()
+                browser.close()
+                converter._close_browser_fetch_pool()
+        outcome["max_concurrency"] = concurrency["max"]
+        return outcome
+
+    def test_guarded_browser_fetches_slow_subresources_concurrently(self):
+        scripts = [f"https://assets-proof.example/s{i}.js" for i in range(12)]
+
+        outcome = self._load_page_with_subresources(scripts, slow_seconds=0.4)
+
+        self.assertEqual(outcome.get("loaded"), 12)
+        self.assertGreater(outcome["max_concurrency"], 1)
+        self.assertLess(outcome["elapsed"], 12 * 0.4 / 2)
+
+    def test_hung_subresource_does_not_hold_navigation_past_its_timeout(self):
+        outcome = self._load_page_with_subresources(
+            ["https://assets-proof.example/ok.js"],
+            slow_seconds=0.0,
+            hang_url="https://slow-proof.example/hang.js",
+            timeout_ms=2000,
+        )
+
+        self.assertTrue(outcome.get("timed_out"))
+        self.assertLess(outcome["elapsed"], 4.0)
 
 
 if __name__ == "__main__":
