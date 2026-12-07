@@ -241,7 +241,7 @@ async function startScan(context: InvoiceRpcContext, payload: unknown): Promise<
   if (!authCode) return badRequest('请填写并保存 IMAP 授权码。')
 
   const jobId = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  const session = context.sessions.createSession(jobId)
+  const session = await context.sessions.createSession(jobId)
   context.scanner.setProgressHandler(progress => context.sessions.recordProgress(jobId, progress.event))
   const scanRequest: ScanRequest = {
     jobId,

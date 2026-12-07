@@ -1,11 +1,13 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
 import { clientRequestSchema, type HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import { isLoopbackHost, type WebServer } from '@deepseek-ai/dsh-host-webserver'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { SessionStore } from '@deepseek-ai/dsh-session'
+import type { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { ArtifactRegistry } from './file-security.js'
 import { InvoiceScanner, type LlmContext } from './invoice-scanner.js'
@@ -13,11 +15,12 @@ import { createInvoiceRpcHandler } from './rpc-handler.js'
 import { resolveRuntimeLayout, type RuntimeConfig } from './runtime.js'
 import { ScanSessionManager } from './storage.js'
 
-export interface PluginContext {
+export interface PluginContext extends Pick<Context, 'effect'> {
   subprocess: SubprocessRuntime
   connection: HostConnectionHandle
   webServer: Pick<WebServer, 'host'>
   sessions: SessionStore
+  sessionData: SessionDataService
   llm: Pick<LlmRuntime, 'prepareCall'>
   agentDefaultModel: LlmContext['agentDefaultModel']
   credentials: CredentialProvider
@@ -32,7 +35,7 @@ export interface PluginConfig extends RuntimeConfig {
 }
 
 export const name = 'invoice-downloader'
-export const inject = ['subprocess', 'connection', 'webServer', 'sessions', 'llm', 'agentDefaultModel', 'credentials']
+export const inject = ['subprocess', 'connection', 'webServer', 'sessions', 'sessionData', 'llm', 'agentDefaultModel', 'credentials']
 
 export function apply(context: PluginContext, config: PluginConfig): void {
   const connection = context.connection
@@ -61,7 +64,7 @@ export function apply(context: PluginContext, config: PluginConfig): void {
   })
 
   const sessions = new ScanSessionManager()
-  sessions.setContext({ sessions: context.sessions })
+  sessions.setContext(context)
   const handler = createInvoiceRpcHandler({
     savePath,
     profileDir,
