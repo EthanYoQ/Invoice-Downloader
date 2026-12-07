@@ -598,8 +598,6 @@ def test_live_purchaser_mismatch_log_redacts_url_candidate_but_preserves_attachm
                     raise PauseAfterClassification()
 
         api.logs = PausingLogList()
-        # 阶段进度写入会把存储快照回写成新的 logs 列表，替换掉这里用于暂停的列表子类。
-        api._report_phase_progress = lambda *_args, **_kwargs: None
 
         def recovered_result(converter, *args, **kwargs):
             del converter, args, kwargs
