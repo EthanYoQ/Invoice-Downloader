@@ -32,6 +32,7 @@ const engineSourceFiles = [
   'invoice_extractor.py',
   'mailbox_scanner.py',
   'main.py',
+  'mime_structure.py',
   'non_invoice_rules.py',
   'pairing_engine.py',
   'pdf_converter.py',

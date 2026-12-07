@@ -2625,6 +2625,7 @@ class InvoiceAppAPI:
                 email_ids = fetcher.fetch_emails_by_date(
                     since_date=since_date,
                     before_date=before_date,
+                    defer_interior_dates=True,
                 )
             except Exception as exc:
                 if cancelled_imap_abort(fetcher, exc):
@@ -2644,6 +2645,10 @@ class InvoiceAppAPI:
                 if cancelled_imap_abort(fetcher, exc):
                     raise RunImapCancelled(request.run_id) from exc
                 raise
+            rejected = getattr(fetcher, "date_rejected_after_download", 0)
+            if rejected:
+                self.stats["emails"] = max(0, self.stats.get("emails", 0) - rejected)
+                self._sync_run_state_store_from_legacy()
             self._append_log("信息", f"共提取到 {len(attachments)} 个附件。", "text-emerald-400")
             return attachments
 
