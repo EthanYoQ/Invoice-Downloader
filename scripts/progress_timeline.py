@@ -2,40 +2,40 @@
 
 用法：python scripts/progress_timeline.py --out <目录> --date-from 2026-06-01 --date-to 2026-06-13
 
-凭据从本机已保存的设置读取，复制到 <目录>/appdata 后再运行，原设置文件不会被改写。
+凭据从本机已保存的设置读取，复制到系统临时目录里的私有设置文件后再运行，结束时删除，
+原设置文件不会被改写，<目录> 里只留时间线和报告。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def isolate_settings(out_dir: Path) -> None:
-    source = Path(os.environ["APPDATA"]) / "InvoiceFlowAI" / "user_settings.json"
-    roaming = out_dir / "appdata" / "Roaming"
-    local = out_dir / "appdata" / "Local"
-    (roaming / "InvoiceFlowAI").mkdir(parents=True, exist_ok=True)
-    local.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, roaming / "InvoiceFlowAI" / "user_settings.json")
-    os.environ["APPDATA"] = str(roaming)
-    os.environ["LOCALAPPDATA"] = str(local)
+TERMINAL_STATES = {"completed", "failed", "cancelled", "idle"}
 
 
-def dwell_table(samples: list[dict]) -> list[dict]:
+def positive_seconds(value: str) -> float:
+    seconds = float(value)
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("必须大于 0")
+    return seconds
+
+
+def dwell_table(samples: list[dict], fields=("progress", "status_text")) -> list[dict]:
     rows: list[dict] = []
     for previous, current in zip(samples, samples[1:]):
-        key = (previous["progress"], previous["status_text"])
-        if rows and (rows[-1]["progress"], rows[-1]["status_text"]) == key:
+        key = {field: previous[field] for field in fields}
+        if rows and all(rows[-1][field] == key[field] for field in fields):
             rows[-1]["seconds"] += current["t"] - previous["t"]
         else:
-            rows.append({"progress": key[0], "status_text": key[1], "seconds": current["t"] - previous["t"]})
+            rows.append({**key, "seconds": current["t"] - previous["t"]})
     for row in rows:
         row["seconds"] = round(row["seconds"], 1)
     return rows
@@ -46,12 +46,12 @@ def main() -> int:
     parser.add_argument("--out", required=True)
     parser.add_argument("--date-from", required=True)
     parser.add_argument("--date-to", required=True)
-    parser.add_argument("--poll-seconds", type=float, default=1.0)
+    parser.add_argument("--poll-seconds", type=positive_seconds, default=1.0)
+    parser.add_argument("--max-seconds", type=positive_seconds, default=3600.0)
     args = parser.parse_args()
 
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    isolate_settings(out_dir)
     sys.path.insert(0, str(REPO_ROOT))
     os.chdir(REPO_ROOT)
 
@@ -59,7 +59,19 @@ def main() -> int:
     from app_api import InvoiceAppAPI
 
     saved = user_settings.UserSettingsStore().load()
-    api = InvoiceAppAPI()
+    with tempfile.TemporaryDirectory(prefix="invoiceflow-timeline-") as private_dir:
+        # 运行中会读写设置，换成私有副本，原设置文件和 --out 目录都不留凭据。
+        store = user_settings.UserSettingsStore(os.path.join(private_dir, "user_settings.json"))
+        store.save(saved)
+        try:
+            api = InvoiceAppAPI()
+            api._settings_store = store
+            return run_timeline(api, saved, args, out_dir)
+        finally:
+            store.clear()
+
+
+def run_timeline(api, saved: dict, args, out_dir: Path) -> int:
     output_dir = out_dir / "output"
     started = time.monotonic()
     result = api.start_processing(
@@ -89,23 +101,27 @@ def main() -> int:
             samples.append(sample)
             timeline.write(json.dumps(sample, ensure_ascii=False) + "\n")
             timeline.flush()
-            if not snapshot.get("is_running") and snapshot.get("run_state") in {"completed", "failed", "cancelled", "idle"} and sample["t"] > 2:
+            if not snapshot.get("is_running") and snapshot.get("run_state") in TERMINAL_STATES and sample["t"] > 2:
+                break
+            if sample["t"] >= args.max_seconds:
+                api.stop_processing()
                 break
             time.sleep(args.poll_seconds)
 
     results = api.get_results()
+    progress_dwell = dwell_table(samples, fields=("progress",))
     report = {
         "elapsed_seconds": samples[-1]["t"],
         "final_state": samples[-1]["run_state"],
         "summary": results.get("summary"),
         "dwell": dwell_table(samples),
         "longest_dwell_share": round(
-            max(row["seconds"] for row in dwell_table(samples)) / max(samples[-1]["t"], 0.01), 3
-        ) if len(samples) > 1 else 1.0,
+            max(row["seconds"] for row in progress_dwell) / max(samples[-1]["t"], 0.01), 3
+        ) if progress_dwell else 1.0,
     }
     (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if report["final_state"] == "completed" else 1
 
 
 if __name__ == "__main__":

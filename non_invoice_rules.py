@@ -25,14 +25,18 @@ _CANCELLATION_TITLE = re.compile(r"取消(?:知会|通知)")
 @dataclass(frozen=True)
 class PdfFacts:
     compact_text: str
-    image_count: int
-    max_drawings_per_page: int
+    looks_blank: bool
     filename: str
+    covers_all_pages: bool
 
     @property
     def has_invoice_marker(self):
         lowered = self.compact_text.lower()
         return any(marker.lower() in lowered for marker in INVOICE_MARKERS)
+
+    @property
+    def has_text_layer(self):
+        return len(self.compact_text) >= BLANK_TEXT_MAX_CHARS
 
     @property
     def has_amount(self):
@@ -52,18 +56,18 @@ class NonInvoiceRule:
 NON_INVOICE_RULES = (
     NonInvoiceRule(
         "NONINVOICE_BLANK_PDF",
-        lambda facts: len(facts.compact_text) < BLANK_TEXT_MAX_CHARS
-        and facts.image_count == 0
-        and facts.max_drawings_per_page <= BLANK_MAX_DRAWINGS_PER_PAGE,
+        lambda facts: facts.looks_blank,
     ),
     NonInvoiceRule(
         "NONINVOICE_BOOKING_CANCELLATION",
         lambda facts: _CANCELLATION_TITLE.search(facts.filename) is not None
+        and facts.has_text_layer
         and not facts.has_invoice_marker,
     ),
     NonInvoiceRule(
         "NONINVOICE_TRAVEL_AGENCY_NO_NUMBER_NO_AMOUNT",
         lambda facts: facts.from_travel_agency
+        and facts.has_text_layer
         and not facts.has_invoice_marker
         and not facts.has_amount,
     ),
@@ -78,21 +82,27 @@ def read_pdf_facts(pdf_path, document_context=None, *, max_pages=10):
         or context.get("file_name")
         or os.path.basename(str(pdf_path or ""))
     )
-    texts = []
-    image_count = 0
-    max_drawings = 0
     with fitz.open(pdf_path) as doc:
-        for page in list(doc)[:max_pages]:
-            texts.append(page.get_text("text") or "")
-            image_count += len(page.get_images())
-            max_drawings = max(max_drawings, len(page.get_drawings()))
+        pages = list(doc)[:max_pages]
+        compact_text = re.sub(r"\s+", "", "".join(page.get_text("text") or "" for page in pages))
+        looks_blank = len(compact_text) < BLANK_TEXT_MAX_CHARS and all(
+            _page_looks_blank(page) for page in pages
+        )
+        covers_all_pages = len(doc) <= max_pages
     return PdfFacts(
-        compact_text=re.sub(r"\s+", "", "".join(texts)),
-        image_count=image_count,
-        max_drawings_per_page=max_drawings,
+        compact_text=compact_text,
+        looks_blank=looks_blank,
         filename=filename,
+        covers_all_pages=covers_all_pages,
     )
 
 
+def _page_looks_blank(page):
+    # get_images 只列出 XObject 图片，扫描件常用的内联图片要靠 get_image_info 才看得到。
+    return not page.get_image_info() and len(page.get_drawings()) <= BLANK_MAX_DRAWINGS_PER_PAGE
+
+
 def match_non_invoice_rule(facts):
+    if not facts.covers_all_pages:
+        return None
     return next((rule for rule in NON_INVOICE_RULES if rule.applies(facts)), None)
