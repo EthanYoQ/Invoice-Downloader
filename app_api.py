@@ -2616,8 +2616,11 @@ class InvoiceAppAPI:
             self._imap_query_range_display = f"SINCE {since_date} / BEFORE {before_date}"
             self._coordinator_since_date = since_date
             self._coordinator_before_date = before_date
-            self._append_log("运行", f"原始用户范围：{self._raw_date_range_display}", "text-blue-400")
-            self._append_log("运行", f"实际 IMAP 查询：{self._imap_query_range_display}", "text-blue-400")
+            self._append_log(
+                "运行",
+                f"筛选日期：{since_date} 至 {request.date_to or since_date}（按邮件日期，北京时间）",
+                "text-blue-400",
+            )
             try:
                 email_ids = fetcher.fetch_emails_by_date(
                     since_date=since_date,
