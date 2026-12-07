@@ -175,6 +175,9 @@ class TriagedUrlRecovery:
         if hop["host_class"] == PLATFORM:
             triage["route"] = "http_probe_to_platform"
             return self._run_browser(hop["url"], source_url, subject, email_id, info)
+        if hop["host_class"] == NOISE:
+            triage["route"] = "http_probe_to_noise"
+            return self._skipped(source_url, "URL_NOISE_HOST_SKIPPED")
         if hop["kind"] == "ofd":
             return self._failed(source_url, "URL_DIRECT_FILE_OFD_UNSUPPORTED")
         if hop["kind"]:
