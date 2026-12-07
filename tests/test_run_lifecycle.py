@@ -1012,7 +1012,7 @@ def test_stop_only_converts_this_runs_imap_abort_to_cancelled(
     assert disconnects == [True]
 
 
-@pytest.mark.parametrize("failure", ["imap_abort", "tls_eof", "tls_zero_return"])
+@pytest.mark.parametrize("failure", ["imap_abort", "tls_eof", "tls_zero_return", "read_timeout"])
 @pytest.mark.parametrize("phase", ["prefetch", "retry"])
 @pytest.mark.parametrize("stop_requested", [False, True])
 def test_real_imap_fetch_disconnect_reaches_run_terminal(
@@ -1045,6 +1045,8 @@ def test_real_imap_fetch_disconnect_reaches_run_terminal(
                 raise imaplib.IMAP4.abort("connection closed")
             if failure == "tls_eof":
                 raise ssl.SSLEOFError(ssl.SSL_ERROR_EOF, "TLS connection closed")
+            if failure == "read_timeout":
+                raise TimeoutError("The read operation timed out")
             raise ssl.SSLZeroReturnError(ssl.SSL_ERROR_ZERO_RETURN, "TLS connection closed")
 
     class WorkerFetcher(EmailFetcher):
