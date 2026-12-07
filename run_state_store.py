@@ -286,4 +286,16 @@ class RunStateStore:
         snapshot["raw_date_range"] = str(raw_date_range or "")
         snapshot["imap_query_range"] = str(imap_query_range or "")
         snapshot["elapsed_seconds"] = self.elapsed_seconds()
+        phase_name = snapshot.get("phase")
+        if (
+            phase_name in Phase.__members__
+            and snapshot.get("run_state") == "running"
+            and not snapshot.get("stop_requested")
+            and not snapshot.get("quota_exhausted")
+        ):
+            # 阶段字段只由 report_phase 在锁内写入，轮询同步旧字段时可能把文案改回上一阶段；
+            # 运行中以阶段字段推导文案，保证显示的永远是最新阶段。
+            _, snapshot["status_text"] = phase_progress(
+                Phase[phase_name], snapshot.get("phase_done", 0), snapshot.get("phase_total", 0)
+            )
         return snapshot

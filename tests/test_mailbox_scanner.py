@@ -38,7 +38,10 @@ class FakeUidMail:
         if command.upper() == "SEARCH":
             return "ok", [self.search_uids]
         if args[1] == MailboxScanner.INTERNALDATE_QUERY:
-            requested = args[0].split(b",")
+            requested = []
+            for part in args[0].split(b","):
+                first, _, last = part.partition(b":")
+                requested.extend(str(n).encode() for n in range(int(first), int(last or first) + 1))
             return "ok", [
                 f'{index} (UID {uid.decode()} INTERNALDATE "{self.internal_dates[uid]}")'.encode()
                 for index, uid in enumerate(requested, 1)
@@ -346,3 +349,14 @@ def test_scan_reports_monotonic_progress_that_ends_complete():
 
     assert reports == sorted(reports)
     assert reports[-1] == 1.0
+
+
+def test_internaldate_prefilter_compresses_contiguous_uids_into_ranges():
+    mail = FakeUidMail(b"1 2 3 7 9 10", lambda *_args: ("ok", []))
+    MailboxScanner(mail).scan(dt.date(2026, 6, 1), dt.date(2026, 6, 14))
+
+    internaldate_calls = [
+        args for command, args in mail.uid_calls
+        if command == "FETCH" and args[1] == MailboxScanner.INTERNALDATE_QUERY
+    ]
+    assert internaldate_calls == [(b"1:3,7,9:10", MailboxScanner.INTERNALDATE_QUERY)]
