@@ -54,6 +54,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 STAGING_PATH_BUDGET = 240
 STAGING_COLLISION_ATTEMPTS = 100
 IMAP_TIMEOUT_SECONDS = 30
+# 断线重连前的等待；停止请求会打断等待。
+IMAP_RECONNECT_BACKOFF_SECONDS = 2.0
 
 
 def _utf16_units(value):
@@ -1349,7 +1351,28 @@ class EmailFetcher:
             self.mail,
             diagnostic_callback=self._emit_mailbox_scan_diagnostic,
             progress_callback=lambda done, total: self._report_phase(Phase.SCAN, done, total),
+            reconnect=self._reconnect,
         )
+
+    def _reconnect(self, mailbox):
+        """给 MailboxScanner 用：换一条新连接并重新选中邮箱。已要求停止时返回 None。"""
+        if self._abort_requested:
+            return None
+        self.disconnect()
+        deadline = time.monotonic() + IMAP_RECONNECT_BACKOFF_SECONDS
+        while not self._abort_requested and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if self._abort_requested:
+            return None
+        logging.warning("IMAP connection lost; reconnecting.")
+        if not self.connect():
+            if self._abort_requested:
+                return None
+            raise ConnectionError("IMAP reconnect failed") from self.connection_error
+        status, _ = self.mail.select(mailbox, readonly=True)
+        if not MailboxScanner.is_ok_status(status):
+            raise ConnectionError("IMAP SELECT after reconnect failed")
+        return self.mail
 
     def connect(self):
         self.certificate_error = False
