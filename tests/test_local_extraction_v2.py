@@ -11,6 +11,7 @@ from app_archive_adapter import AppArchiveAdapter
 from candidate_pipeline import CandidatePipeline
 from extraction_pipeline import ExtractionOutcome, ExtractionPipeline, RemoteExtractionRequest
 from invoice_extractor import InvoiceExtractor
+from url_trace_sanitizer import sanitize_persistence_payload
 from user_settings import DEFAULT_GLM_PROFILE_LIMITS, UserSettingsStore
 
 FONT = "china-s"
@@ -416,4 +417,7 @@ def test_trace_records_route_engine_and_timing_per_document():
     assert (by_sequence[1]["route"], by_sequence[1]["engine"]) == ("remote", "track_a")
     assert by_sequence[1]["remote_ms"] >= 10
     assert all(isinstance(event["local_ms"], float) for event in events)
+    persisted = sanitize_persistence_payload(dict(by_sequence[1]))
+    assert (persisted["route"], persisted["engine"]) == ("remote", "track_a")
+    assert persisted["remote_ms"] == by_sequence[1]["remote_ms"]
     json.dumps(events)

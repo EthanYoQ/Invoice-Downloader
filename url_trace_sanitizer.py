@@ -30,6 +30,8 @@ _SAFE_TOKEN_FIELDS = frozenset(
         "attachment_ext",
         "mime_content_type",
         "pdf_health_class",
+        "route",
+        "engine",
     }
 )
 _SAFE_COUNT_FIELDS = frozenset(
