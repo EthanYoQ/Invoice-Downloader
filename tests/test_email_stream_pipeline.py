@@ -92,6 +92,7 @@ class _Harness:
         self.archived = []
         self.writer_threads = set()
         self.remote_calls = []
+        self.not_invoices_at_archive = set()
         self._remote = remote or _invoice
         self._fetch = fetch or _invoice
         self._local_delay = local_delay or (lambda _candidate: 0.0)
@@ -115,6 +116,11 @@ class _Harness:
 
         def normalize(outcome):
             info = dict(outcome.to_legacy_payload()["info_json"])
+            if (
+                outcome.candidate.identity.source_kind != "url"
+                and info["InvoiceNumber"] in self.not_invoices_at_archive
+            ):
+                info = {"InvoiceNumber": f"receipt-{info['InvoiceNumber']}", "is_invoice": False}
             self.trace.set_fields(
                 outcome.candidate.identity.document_id, normalized_fields=info
             )
@@ -218,6 +224,26 @@ def test_attachment_in_a_later_email_wins_over_a_link_that_was_already_fetched(t
         ("url", "retained", "PROVIDER_URL_REDUNDANT_WITH_ARCHIVED_INVOICE"),
         ("attachment", "resolved", ""),
     ]
+    assert report.can_complete is True
+
+
+def test_link_skipped_for_an_attachment_that_does_not_archive_as_an_invoice_is_fetched_late(tmp_path):
+    harness = _Harness(tmp_path)
+    harness.not_invoices_at_archive.add(_number(1))
+
+    def feed(emit):
+        emit("m1", [_attachment("m1", _number(1)), _provider_link("m1", _number(1))])
+        emit("m2", [_attachment("m2", _number(2))])
+
+    report = harness.session.run(feed, emails_total=2)
+
+    assert harness.fetched == [_number(1)]
+    assert harness.session.url_fetches_late == 1
+    assert harness.files() == {
+        f"receipt-{_number(1)}.pdf": "attachment",
+        f"{_number(1)}.pdf": "url",
+        f"{_number(2)}.pdf": "attachment",
+    }
     assert report.can_complete is True
 
 
