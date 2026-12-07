@@ -4180,6 +4180,7 @@ class InvoiceAppAPI:
         *,
         candidate,
         secrets,
+        company=None,
     ):
         with self._admission_lock:
             worker_active = bool(self._worker_thread and self._worker_thread.is_alive())
@@ -4232,7 +4233,7 @@ class InvoiceAppAPI:
                 self._effective_date_from = candidate.date_from
                 self._effective_date_to = candidate.date_to
 
-                active_company = str(previous_settings.get("company") or "").strip()
+                active_company = str(company or "").strip() or str(previous_settings.get("company") or "").strip()
                 remember_settings = bool(previous_settings.get("remember_settings", True))
                 self._active_run_config = {
                     "company": active_company,
@@ -4421,7 +4422,7 @@ class InvoiceAppAPI:
             self._safe_emit_stage_event("start_processing", "exit", {"result": "started"})
             return {"success": True, "message": "任务已启动"}
 
-    def start_processing(self, rules_text, save_path, date_from=None, date_to=None, email_address=None, auth_code=None, api_key=None):
+    def start_processing(self, rules_text, save_path, date_from=None, date_to=None, email_address=None, auth_code=None, api_key=None, company=None):
         if not self._run_lifecycle.can_begin or self._is_running or (self._worker_thread and self._worker_thread.is_alive()):
             return {"success": False, "message": "任务已在运行中"}
 
@@ -4443,6 +4444,7 @@ class InvoiceAppAPI:
         return self._admit_processing_run(
             candidate=candidate,
             secrets=secrets,
+            company=company,
         )
 
     def get_processed_records(self):

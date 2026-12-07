@@ -1393,3 +1393,39 @@ def test_full_account_and_secrets_never_enter_runtime_surfaces(tmp_path: Path, m
     assert auth not in rendered
     assert api_key not in rendered
     assert "qq" in rendered.lower()
+
+
+@pytest.mark.parametrize(
+    ("stored", "passed", "expected"),
+    [
+        ({"company": "", "remember_settings": False}, "星河科技", "星河科技"),
+        ({"company": "旧公司", "remember_settings": True}, "星河科技", "星河科技"),
+        ({"company": "旧公司", "remember_settings": True}, None, "旧公司"),
+    ],
+)
+def test_start_processing_uses_company_from_caller(tmp_path: Path, monkeypatch, stored, passed, expected):
+    from app_api import InvoiceAppAPI
+
+    api = InvoiceAppAPI()
+    release_worker = threading.Event()
+    monkeypatch.setattr(api._settings_store, "load", lambda: dict(stored))
+    monkeypatch.setattr(api, "_processing_worker", lambda *_args: release_worker.wait(2))
+    monkeypatch.setattr(api, "_start_truth_audit_async", lambda *_args: None)
+    monkeypatch.setattr(api, "_safe_write_run_config", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(api, "save_user_settings", lambda payload: {"success": True})
+    kwargs = {} if passed is None else {"company": passed}
+    result = api.start_processing(
+        "",
+        str(tmp_path / "out"),
+        "2026-01-01",
+        "2026-01-31",
+        "someone@qq.com",
+        "AUTH-SECRET",
+        "API-SECRET",
+        **kwargs,
+    )
+    release_worker.set()
+    if api._worker_thread is not None:
+        api._worker_thread.join(2)
+    assert result == {"success": True, "message": "任务已启动"}
+    assert api._active_run_config["company"] == expected
