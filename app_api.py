@@ -461,7 +461,10 @@ class _ProcessingPipelineSession:
             retried_failures = list(retryable_failures)
         report_phase = getattr(self._api, "_report_phase_progress", None)
         if callable(report_phase):
-            report_phase(Phase.ARCHIVE)
+            try:
+                report_phase(Phase.ARCHIVE)
+            except Exception:
+                pass
         terminal_failures = sorted(
             [
                 *recovered_failures,
