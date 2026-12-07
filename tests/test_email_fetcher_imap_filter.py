@@ -122,7 +122,7 @@ class EmailFetcherImapFilterTests(unittest.TestCase):
             call for call in mail.uid_calls
             if call[0] == "FETCH" and "HEADER.FIELDS" in call[1][1]
         ]
-        self.assertEqual(len(header_calls), 1)
+        self.assertEqual(len(header_calls), 3)
         self.assertNotIn(b"5", result)
         self.assertNotIn(b"7", result)
         self.assertIn(b"8", result)

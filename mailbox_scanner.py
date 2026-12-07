@@ -73,7 +73,7 @@ class MailboxScanner:
         self,
         mail,
         *,
-        header_batch_size: int = 200,
+        header_batch_size: int = 50,
         body_batch_size: int = 25,
         internaldate_batch_size: int = 1000,
         prefilter_margin_days: int = 31,
