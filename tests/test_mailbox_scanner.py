@@ -22,9 +22,10 @@ def _message(uid):
 
 
 class FakeUidMail:
-    def __init__(self, search_uids, fetch_handler):
+    def __init__(self, search_uids, fetch_handler, internal_dates=None):
         self.search_uids = search_uids
         self.fetch_handler = fetch_handler
+        self.internal_dates = internal_dates or {}
         self.uid_calls = []
         self.selected = None
 
@@ -36,6 +37,13 @@ class FakeUidMail:
         self.uid_calls.append((command, args))
         if command.upper() == "SEARCH":
             return "ok", [self.search_uids]
+        if args[1] == MailboxScanner.INTERNALDATE_QUERY:
+            requested = args[0].split(b",")
+            return "ok", [
+                f'{index} (UID {uid.decode()} INTERNALDATE "{self.internal_dates[uid]}")'.encode()
+                for index, uid in enumerate(requested, 1)
+                if uid in self.internal_dates
+            ]
         return self.fetch_handler(*args)
 
 
@@ -254,3 +262,87 @@ def test_fetch_messages_deduplicates_input_and_rejects_payload_without_uid_metad
 
     assert list(fetched) == [b"10", b"11"]
     assert calls == [b"10,11", b"10"]
+
+
+def test_prefilter_skips_header_fetch_for_mail_received_far_outside_the_window():
+    header_requests = []
+
+    def fetch(uid_set, _query):
+        header_requests.append(uid_set)
+        return "ok", [
+            _header_part(index, int(uid), "Wed, 10 Jun 2026 10:00:00 +0800")
+            for index, uid in enumerate(uid_set.split(b","), 1)
+        ]
+
+    mail = FakeUidMail(
+        b"1 2 3 4",
+        fetch,
+        internal_dates={
+            b"1": "01-Jan-2020 10:00:00 +0800",
+            b"2": "10-Jun-2026 10:00:00 +0800",
+            b"3": "01-Jan-2030 10:00:00 +0800",
+        },
+    )
+    refs = MailboxScanner(mail).scan(dt.date(2026, 6, 1), dt.date(2026, 6, 14))
+
+    assert header_requests == [b"2,4"]
+    assert [ref.uid for ref in refs] == [b"2", b"4"]
+
+
+def test_prefilter_margin_keeps_mail_whose_date_header_lags_receipt():
+    def fetch(uid_set, _query):
+        assert uid_set == b"5"
+        return "ok", [_header_part(1, 5, "Sat, 13 Jun 2026 23:00:00 +0800", "02-Jul-2026 09:00:00 +0800")]
+
+    mail = FakeUidMail(b"5", fetch, internal_dates={b"5": "02-Jul-2026 09:00:00 +0800"})
+    refs = MailboxScanner(mail).scan(dt.date(2026, 6, 1), dt.date(2026, 6, 14))
+
+    assert [ref.uid for ref in refs] == [b"5"]
+
+
+def test_failed_internaldate_fetch_keeps_every_uid_as_candidate():
+    def fetch(uid_set, query):
+        if query == MailboxScanner.INTERNALDATE_QUERY:
+            return "NO", [b"busy"]
+        return "ok", [
+            _header_part(index, int(uid), "Wed, 10 Jun 2026 10:00:00 +0800")
+            for index, uid in enumerate(uid_set.split(b","), 1)
+        ]
+
+    class FailingInternalDateMail(FakeUidMail):
+        def uid(self, command, *args):
+            self.uid_calls.append((command, args))
+            if command.upper() == "SEARCH":
+                return "ok", [self.search_uids]
+            return self.fetch_handler(*args)
+
+    refs = MailboxScanner(FailingInternalDateMail(b"1 2 3", fetch), max_attempts=1).scan(
+        dt.date(2026, 6, 1), dt.date(2026, 6, 14)
+    )
+
+    assert [ref.uid for ref in refs] == [b"1", b"2", b"3"]
+
+
+def test_scan_reports_monotonic_progress_that_ends_complete():
+    reports = []
+
+    def fetch(uid_set, _query):
+        return "ok", [
+            _header_part(index, int(uid), "Wed, 10 Jun 2026 10:00:00 +0800")
+            for index, uid in enumerate(uid_set.split(b","), 1)
+        ]
+
+    uids = " ".join(str(uid) for uid in range(1, 26)).encode()
+    internal_dates = {
+        str(uid).encode(): ("10-Jun-2026 10:00:00 +0800" if uid % 5 == 0 else "01-Jan-2020 10:00:00 +0800")
+        for uid in range(1, 26)
+    }
+    MailboxScanner(
+        FakeUidMail(uids, fetch, internal_dates=internal_dates),
+        internaldate_batch_size=10,
+        header_batch_size=2,
+        progress_callback=lambda done, total: reports.append(done / total),
+    ).scan(dt.date(2026, 6, 1), dt.date(2026, 6, 14))
+
+    assert reports == sorted(reports)
+    assert reports[-1] == 1.0

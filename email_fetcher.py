@@ -41,6 +41,7 @@ from pinned_http import PinnedHttpTransport
 from url_security import PublicUrlPolicy
 from url_trace_sanitizer import sanitize_url_for_log, stable_hash
 from mailbox_scanner import MailboxScanError, MailboxScanner, UnresolvedMailboxInputError
+from run_progress import Phase
 try:
     from pyzbar.pyzbar import decode
 except ImportError:
@@ -1195,7 +1196,7 @@ def _build_link_candidate_decision(url, anchor_text="", *, tier, sender_addr="",
     ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
 
 class EmailFetcher:
-    def __init__(self, email_address, auth_code, imap_server="imap.qq.com", imap_port=993, staging_dir="staging", monitoring_dir=None, progress_callback=None):
+    def __init__(self, email_address, auth_code, imap_server="imap.qq.com", imap_port=993, staging_dir="staging", monitoring_dir=None, progress_callback=None, phase_progress=None):
         self.email_address = email_address
         self.auth_code = auth_code
         self.imap_server = imap_server
@@ -1203,6 +1204,7 @@ class EmailFetcher:
         self.staging_dir = os.path.abspath(staging_dir)
         self.monitoring_dir = os.path.abspath(monitoring_dir) if monitoring_dir else ""
         self.progress_callback = progress_callback
+        self.phase_progress = phase_progress
         self.mail = None
         self._abort_requested = False
         self.certificate_error = False
@@ -1214,6 +1216,13 @@ class EmailFetcher:
         if callable(self.progress_callback):
             try:
                 self.progress_callback(str(message or ""))
+            except Exception:
+                pass
+
+    def _report_phase(self, phase, done, total):
+        if callable(self.phase_progress):
+            try:
+                self.phase_progress(phase, done, total)
             except Exception:
                 pass
 
@@ -1360,6 +1369,7 @@ class EmailFetcher:
         return MailboxScanner(
             self.mail,
             diagnostic_callback=self._emit_mailbox_scan_diagnostic,
+            progress_callback=lambda done, total: self._report_phase(Phase.SCAN, done, total),
         )
 
     def connect(self):
@@ -1879,6 +1889,8 @@ class EmailFetcher:
                 })
 
         batch_total = max(1, (len(ordered_email_ids) + scanner.body_batch_size - 1) // scanner.body_batch_size)
+        emails_done = 0
+        self._report_phase(Phase.DOWNLOAD, emails_done, len(ordered_email_ids))
         for batch_index, message_batch in enumerate(
             scanner.iter_message_batches(ordered_email_ids), start=1
         ):
@@ -2556,6 +2568,8 @@ class EmailFetcher:
                     attachment_info = None
                     processed_attachment = None
                     payload = None
+                    emails_done += 1
+                    self._report_phase(Phase.DOWNLOAD, emails_done, len(ordered_email_ids))
 
             time.sleep(EMAIL_FETCH_LOOP_PAUSE_SECONDS)
             prefetched_messages.clear()

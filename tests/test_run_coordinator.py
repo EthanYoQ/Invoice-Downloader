@@ -661,6 +661,10 @@ def test_app_api_progress_snapshot_is_independent_and_keeps_exact_frontend_shape
         "build_identity",
         "raw_date_range",
         "imap_query_range",
+        "phase",
+        "phase_done",
+        "phase_total",
+        "elapsed_seconds",
     }
     assert second["logs"][0]["msg"] == "safe"
     assert second["stats"]["emails"] == 1
