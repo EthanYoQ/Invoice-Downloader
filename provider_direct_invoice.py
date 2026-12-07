@@ -63,7 +63,12 @@ def infer_direct_invoice_family(url):
     parsed = urlparse(str(url or "").strip())
     host = (parsed.hostname or "").lower()
     path = (parsed.path or "").lower()
-    if host in CHINATAX_DPPT_HOSTS and "/kpfw/fpjfzz/v1/exportdzfpwjewm" in path:
+    if (
+        parsed.scheme.lower() == "https"
+        and parsed.port == CHINATAX_DPPT_PORT
+        and host in CHINATAX_DPPT_HOSTS
+        and "/kpfw/fpjfzz/v1/exportdzfpwjewm" in path
+    ):
         return "chinatax_direct_invoice"
     if host == "fp.bwjf.cn" and (path.startswith("/u/") or path.startswith("/downsigninvoice")):
         return "bwjf_signed_invoice"

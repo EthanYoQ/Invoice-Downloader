@@ -3,8 +3,8 @@
 - platform 与已识别的 provider：交给浏览器子进程客户端（现有平台恢复路径）。
 - direct_file：进程内 HTTP 下载，不启动浏览器。
 - wrapper / unknown：一次带体积上限的 GET，手动跟随重定向，只看最终域名和
-  Content-Type。落到发票平台就转平台路径，返回 PDF/OFD/XML/ZIP 就直接用这次的
-  响应体，否则留档。不加载子资源。
+  Content-Type。落到发票平台就转平台路径，返回 PDF/XML/ZIP 就直接用这次的
+  响应体，OFD 不支持直连，其余留档。不加载子资源。
 - noise：不发请求，直接留档。
 
 每一跳都经过 PublicUrlPolicy（公网地址、端口白名单）和 PinnedHttpTransport
@@ -203,7 +203,8 @@ class TriagedUrlRecovery:
         target = policy.validate(url)
         with requests.Session() as session:
             for redirect_count in range(PROBE_MAX_REDIRECTS + 1):
-                if self._now() > deadline:
+                remaining = deadline - self._now()
+                if remaining <= 0:
                     raise TimeoutError("probe deadline exceeded")
                 verdict = classify_url(target.url)
                 if redirect_count and verdict.host_class in (PLATFORM, NOISE):
@@ -216,8 +217,9 @@ class TriagedUrlRecovery:
                     "GET",
                     target,
                     headers=PROBE_HEADERS,
-                    timeout=PROBE_TIMEOUT_SECONDS,
+                    timeout=min(PROBE_TIMEOUT_SECONDS, remaining),
                     max_response_bytes=PROBE_MAX_RESPONSE_BYTES,
+                    expired=lambda: self._now() > deadline,
                 )
                 status = int(getattr(response, "status_code", 0) or 0)
                 headers = getattr(response, "headers", {}) or {}

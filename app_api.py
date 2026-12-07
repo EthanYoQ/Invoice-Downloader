@@ -163,7 +163,8 @@ class _EmailStreamPlanner:
 
     一个线程顺序处理两类消息：新到的邮件（建候选、本地解析、把需要模型的交给远程池）和
     识别结果。结果按喂入顺序收下，链接的冗余判定因此总能看到同一封及更早邮件识别出的全部发票。
-    落盘留给收尾归约一次做完，中途停止或失败时输出目录里不会留下这次运行的文件。
+    落盘留给收尾归约一次做完。识别阶段停止或失败时输出目录里不会留下这次运行的文件；
+    归约开始后（含其中的链接补抓和重试）停止，已归档的主文档会留在输出目录。
     """
 
     # 已下载但还没开始本地解析的邮件数上限，约两个下载批次；超过后下载线程等待。
@@ -2678,6 +2679,8 @@ class InvoiceAppAPI:
                         return {"success": False, "code": "certificate", "message": ImapCertificateError.user_message}
                     if getattr(fetcher, "timeout_error", False):
                         return {"success": False, "code": "timeout", "message": ImapTimeoutError.user_message}
+                    if isinstance(getattr(fetcher, "connection_error", None), OSError):
+                        return {"success": False, "code": "error", "message": "邮箱连接异常，请检查 IMAP 设置或网络"}
                     return {"success": False, "code": "auth_failed", "message": "邮箱 IMAP 登录验证失败"}
             except Exception:
                 return {"success": False, "code": "error", "message": "邮箱连接异常，请检查授权码、IMAP 设置或网络"}
@@ -2738,6 +2741,8 @@ class InvoiceAppAPI:
                     return {"success": False, "code": "certificate", "message": ImapCertificateError.user_message}
                 if getattr(fetcher, "timeout_error", False):
                     return {"success": False, "code": "timeout", "message": ImapTimeoutError.user_message}
+                if isinstance(getattr(fetcher, "connection_error", None), OSError):
+                    return {"success": False, "code": "error", "message": "邮箱连接异常，请检查 IMAP 设置或网络"}
                 return {"success": False, "code": "auth_failed", "message": "邮箱授权验证失败，请检查授权码、IMAP 设置或网络"}
             return {"success": True, "code": "ok", "message": "邮箱授权验证成功"}
         except Exception:
@@ -2875,13 +2880,14 @@ class InvoiceAppAPI:
             ).strftime("%Y-%m-%d") if request.date_to else (
                 datetime.now() + timedelta(days=1)
             ).strftime("%Y-%m-%d")
-            self._raw_date_range_display = f"{since_date} -> {request.date_to or since_date}"
+            end_date = request.date_to or datetime.now().strftime("%Y-%m-%d")
+            self._raw_date_range_display = f"{since_date} -> {end_date}"
             self._imap_query_range_display = f"SINCE {since_date} / BEFORE {before_date}"
             self._coordinator_since_date = since_date
             self._coordinator_before_date = before_date
             self._append_log(
                 "运行",
-                f"筛选日期：{since_date} 至 {request.date_to or since_date}（按邮件日期，北京时间）",
+                f"筛选日期：{since_date} 至 {end_date}（按邮件日期，北京时间）",
                 "text-blue-400",
             )
             try:
@@ -3152,6 +3158,7 @@ class InvoiceAppAPI:
         self._migrate_completed_output_state(output_state_dir)
         business_records = self._load_business_records(save_path, output_state_dir, _extractor)
         working_history = set(self._load_committed_history(output_state_dir))
+        self._cwt_cancellation_registry = []
         sidecar = {}
         sidecar_lock = threading.Lock()
         self._pipeline_sidecar = sidecar

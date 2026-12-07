@@ -245,6 +245,10 @@ class ExtractionStream:
         )
 
     def _remote_outcome(self, item: _StreamItem, runner) -> ExtractionOutcome:
+        with self._lock:
+            breaker = self._breaker
+        if breaker is not None:
+            return self._propagated(item.candidate, breaker)
         try:
             return self._pipeline._coerce_result(item.candidate, runner(item.candidate))
         except Exception as exc:

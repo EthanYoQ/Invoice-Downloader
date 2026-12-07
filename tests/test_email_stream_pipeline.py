@@ -476,11 +476,14 @@ def test_quota_exhaustion_midway_still_archives_local_results_then_fails_closed(
         return _invoice(candidate)
 
     harness = _Harness(tmp_path, remote=remote)
+    progress = []
+    harness.api._report_pipeline_progress = progress.append
 
     def feed(emit):
         emit("m1", [_attachment("m1", _number(1))])
         emit("m2", [_attachment("m2", _number(2), needs_model=True)])
-        assert _wait(lambda: harness.remote_calls == [_number(2)])
+        # 发票 2 的 402 识别结果落定后熔断才生效，之后再送发票 3。
+        assert _wait(lambda: progress and progress[-1].documents_done == 2)
         emit("m3", [_attachment("m3", _number(3), needs_model=True)])
         emit("m4", [_attachment("m4", _number(4))])
 
@@ -512,6 +515,7 @@ def test_download_waits_when_recognition_falls_behind(tmp_path, monkeypatch):
 
     worker = threading.Thread(target=lambda: harness.session.run(feed, emails_total=6))
     worker.start()
+    assert _wait(lambda: len(emitted) >= 2)
     time.sleep(0.2)
     held_back = len(emitted)
     release.set()

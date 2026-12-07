@@ -1976,6 +1976,8 @@ class PDFConverter:
                             if wrapper_detected:
                                 artifacts.extend(self._attempt_click_downloads(page, artifact_prefix))
 
+                            # 先等在途请求落地，它们的响应才会进 captured_responses。
+                            self._settle_browser_page(page)
                             for response_item in captured_responses:
                                 try:
                                     artifact = self._capture_response_artifact(
@@ -2272,6 +2274,8 @@ class PDFConverter:
                                 artifacts.extend(dom_artifacts)
                                 network_logs.extend(dom_logs)
 
+                            # 先等在途请求落地，它们的响应才会进 captured_responses。
+                            self._settle_browser_page(page)
                             for response_item in captured_responses:
                                 try:
                                     artifact = self._capture_direct_invoice_response_artifact(

@@ -217,6 +217,9 @@ class FakeBrowserPage:
     def is_closed(self):
         return self.closed
 
+    def wait_for_timeout(self, timeout_ms):
+        time.sleep(timeout_ms / 1000)
+
 
 class FakeNavigationPage(FakeBrowserPage):
     def __init__(self, response):

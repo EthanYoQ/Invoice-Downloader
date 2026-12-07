@@ -42,7 +42,7 @@ class Stage(Enum):
 
 PIPELINE_START = Phase.SCAN.end
 PIPELINE_END = Phase.ARCHIVE.start
-# 并发段末尾留给"只剩在途链接"的等待：这几个百分点按已等待时间推进，单个慢链接不会让进度条停住。
+# 实际完成度最多到 WORK_END；只剩链接时按已等待时间从当前位置向 PIPELINE_END 推进，慢链接不会让进度条停住。
 TAIL_RESERVE = 4
 WORK_END = PIPELINE_END - TAIL_RESERVE
 # 约等于单个平台链接的抓取时限，等满这么久尾段走完。
@@ -82,7 +82,7 @@ class PipelineSnapshot:
         )
         if self.tail_fraction <= 0:
             return work
-        return WORK_END + int(TAIL_RESERVE * min(1.0, self.tail_fraction))
+        return work + int((PIPELINE_END - work) * min(1.0, self.tail_fraction))
 
     def stages(self) -> dict[str, dict[str, int]]:
         return {
@@ -215,12 +215,11 @@ class PipelineProgress:
             self._emit()
 
     def waiting_on_links(self, waited_seconds: float) -> None:
-        """邮件都下载并识别完、只剩在途链接时调用，按已等待的时间推进预留的尾段。"""
+        """邮件都下载并识别完、只剩链接时调用，按已等待的时间从当前进度向并发段终点推进。"""
         with self._lock:
-            tail = max(self._tail, min(1.0, waited_seconds / TAIL_WAIT_SECONDS))
-            moved = int(TAIL_RESERVE * tail) != int(TAIL_RESERVE * self._tail)
-            self._tail = tail
-            if moved:
+            before = self._snapshot().percent
+            self._tail = max(self._tail, min(1.0, waited_seconds / TAIL_WAIT_SECONDS))
+            if self._snapshot().percent != before:
                 self._emit()
 
     def document_done(self, email_id: str) -> None:
