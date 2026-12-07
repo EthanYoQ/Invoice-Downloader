@@ -49,7 +49,9 @@ from provider_direct_invoice import (
     normalize_token as normalize_direct_token,
     parse_direct_invoice_xml_fields,
 )
+from bounded_url_recovery import GENERIC_NAVIGATION_TIMEOUT_MS, GENERIC_PAGE_READ_TIMEOUT_MS
 from pinned_http import PinnedHttpTransport
+from url_classifier import is_platform_host, url_hostname
 from url_security import PublicUrlPolicy, PublicUrlPolicyError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -105,7 +107,9 @@ class PDFConverter:
     ):
         self.staging_dir = os.path.abspath(staging_dir)
         self.timeout_ms = timeout_ms
-        self.generic_timeout_ms = max(8000, min(int(timeout_ms or 0) or 30000, 12000))
+        self.generic_timeout_ms = max(
+            8000, min(int(timeout_ms or 0) or 30000, GENERIC_NAVIGATION_TIMEOUT_MS)
+        )
         self.provider_settle_timeout_ms = max(1500, min(int(timeout_ms or 0) or 30000, 4000))
         self.url_policy = url_policy or PublicUrlPolicy(
             allowed_host_ports=self.DIRECT_INVOICE_ALLOWED_HOST_PORTS
@@ -148,12 +152,32 @@ class PDFConverter:
     def _compact_text(value):
         return re.sub(r"\s+", "", str(value or "")).strip().lower()
 
+    GATEWAY_ERROR_TOKENS = (
+        "无法跳转到所请求的网页",
+        "the url you requested has been blocked",
+        "this url has been blocked",
+        "502 bad gateway",
+        "504 gateway time-out",
+        "504 gateway timeout",
+        "网关错误",
+    )
+    GATEWAY_ERROR_STATUSES = frozenset({502, 503, 504})
+    BLANK_PAGE_MAX_TEXT_CHARS = 20
+    VISUAL_CONTENT_SELECTOR = "img, canvas, embed, object, iframe, svg"
+
     @staticmethod
     def _read_body_text(page):
         try:
-            return page.locator("body").inner_text(timeout=5000)
+            return page.locator("body").inner_text(timeout=GENERIC_PAGE_READ_TIMEOUT_MS)
         except Exception:
             return ""
+
+    @classmethod
+    def _page_has_visual_content(cls, page):
+        try:
+            return page.locator(cls.VISUAL_CONTENT_SELECTOR).count() > 0
+        except Exception:
+            return True
 
     @staticmethod
     def _safe_page_title(page):
@@ -183,9 +207,26 @@ class PDFConverter:
         normalized = str(text or "").lower()
         return any(keyword in normalized for keyword in keywords)
 
-    def _classify_generic_page(self, url, title_text, body_text, response_status=None):
+    def _classify_generic_page(
+        self, url, title_text, body_text, response_status=None, has_visual_content=True
+    ):
         normalized = self._normalized_page_text(url, title_text, body_text)
         normalized_lower = normalized.lower()
+        if response_status in self.GATEWAY_ERROR_STATUSES or any(
+            token in normalized_lower for token in self.GATEWAY_ERROR_TOKENS
+        ):
+            return (
+                "URL_GATEWAY_ERROR_PAGE_SKIPPED",
+                "URL resolved to a link-gateway or upstream error page and was skipped before PDF generation.",
+            )
+        if (
+            len(self._compact_text(body_text)) < self.BLANK_PAGE_MAX_TEXT_CHARS
+            and not has_visual_content
+        ):
+            return (
+                "URL_BLANK_PAGE_SKIPPED",
+                "URL resolved to a blank page and was skipped before PDF generation.",
+            )
         auth_tokens = (
             "登录",
             "login",
@@ -2255,14 +2296,23 @@ class PDFConverter:
                         link_meta["page_title"],
                         body_text,
                         getattr(response, "status", None),
+                        has_visual_content=self._page_has_visual_content(page),
                     )
+                    if not reason_code and not (
+                        is_platform_host(url_hostname(url))
+                        or is_platform_host(url_hostname(effective_page_url))
+                    ):
+                        reason_code, reason_message = (
+                            "URL_PAGE_PDF_DISABLED_FOR_NON_PLATFORM",
+                            "Webpage-to-PDF rendering is limited to invoice platform hosts.",
+                        )
                     if reason_code:
                         log_level = logging.error if reason_code == "URL_AUTH_WALL_DETECTED" else logging.info
                         log_level("%s at %s", reason_code, safe_log_url)
                         self._append_process_log("INFO", reason_code, url)
                         link_meta.update(
                             {
-                                "status": "skipped" if reason_code == "URL_NON_INVOICE_PAGE_SKIPPED" else "failed",
+                                "status": "failed" if reason_code == "URL_AUTH_WALL_DETECTED" else "skipped",
                                 "reason_code": reason_code,
                                 "message": reason_message,
                             }

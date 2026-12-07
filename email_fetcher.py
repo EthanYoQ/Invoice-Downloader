@@ -38,6 +38,7 @@ from provider_direct_invoice import (
     is_direct_invoice_family_url,
 )
 from pinned_http import PinnedHttpTransport
+from url_classifier import DIRECT_FILE, NOISE, PLATFORM, classify_url
 from url_security import PublicUrlPolicy
 from url_trace_sanitizer import sanitize_url_for_log, stable_hash
 from mailbox_scanner import MailboxScanError, MailboxScanner, UnresolvedMailboxInputError
@@ -321,6 +322,12 @@ DEFINITE_NOISE_HOST_PATH_PREFIX_RULES = {
     "i-mkt.jd.com": (
         ("/subscribe/index", "B_DEFINITE_NOISE_JD_SUBSCRIPTION_PAGE"),
     ),
+}
+# 链接分流结果到预筛动作的映射。wrapper 与 unknown 不在表里：有链接级提示才进入轻量探测。
+URL_HOST_CLASS_ROUTES = {
+    NOISE: ("retain_only", "B_URL_NOISE_HOST_RETAINED"),
+    PLATFORM: ("main_chain", "B_LINK_PLATFORM_HOST"),
+    DIRECT_FILE: ("main_chain", "B_LINK_DIRECT_FILE"),
 }
 BILLING_HINT_KEYWORDS = (
     "invoice",
@@ -670,14 +677,9 @@ def _has_link_hint(text, keywords):
     return any(keyword in sample for keyword in keywords)
 
 
-def _combined_link_hint_text(url, anchor_text="", *, sender_addr="", subject="", body_text=""):
-    return " ".join([
-        str(url or "").lower(),
-        str(anchor_text or "").lower(),
-        str(sender_addr or "").lower(),
-        str(subject or "").lower(),
-        str(body_text or "").lower(),
-    ])
+def _has_email_level_hint(*, sender_addr="", subject="", body_text=""):
+    sample = " ".join([str(sender_addr or ""), str(subject or ""), str(body_text or "")])
+    return _has_link_hint(sample, DOCUMENT_LINK_HINTS) or _has_link_hint(sample, BILLING_HINT_KEYWORDS)
 
 
 def _augment_link_decision(decision, url, anchor_text, *, sender_addr="", subject="", body_text=""):
@@ -1087,19 +1089,17 @@ def _build_link_candidate_decision(url, anchor_text="", *, tier, sender_addr="",
     if path_ext in {'.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.css', '.js'}:
         strong_signals.append("decorative_asset_link")
 
-    combined_hint = _combined_link_hint_text(
-        url,
-        anchor_text,
-        sender_addr=sender_addr,
-        subject=subject,
-        body_text=body_text,
-    )
-    has_document_hint = _has_link_hint(combined_hint, DOCUMENT_LINK_HINTS)
-    has_billing_hint = _has_link_hint(combined_hint, BILLING_HINT_KEYWORDS)
-    if not has_document_hint:
+    verdict = classify_url(url, anchor_text, sender_addr)
+    if not verdict.link_hint:
         weak_signals.append("missing_link_keywords")
-    if not has_billing_hint:
-        weak_signals.append("missing_billing_hints")
+    if _has_email_level_hint(sender_addr=sender_addr, subject=subject, body_text=body_text):
+        weak_signals.append("email_level_document_hint")
+    if tier in {1, 2, 3}:
+        weak_signals.append(f"email_tier_{tier}")
+    triage_fields = {
+        "url_host_class": verdict.host_class,
+        "url_triage_rule": verdict.rule,
+    }
 
     if extreme_signal or len(set(strong_signals)) >= 2:
         reason_code = "A_EXTREME_NEGATIVE_SIGNAL" if extreme_signal else "A_TWO_STRONG_NEGATIVE_SIGNALS"
@@ -1123,6 +1123,7 @@ def _build_link_candidate_decision(url, anchor_text="", *, tier, sender_addr="",
             strong_signals=[f"{provider_family}_provider_family"],
             weak_signals=weak_signals,
             link_group_key=build_link_group_key(url),
+            **triage_fields,
         ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
 
     if provider_family == "baiwang":
@@ -1141,6 +1142,7 @@ def _build_link_candidate_decision(url, anchor_text="", *, tier, sender_addr="",
                 strong_signals=["baiwang_provider_family"],
                 weak_signals=weak_signals,
                 link_group_key=build_link_group_key(url),
+                **triage_fields,
             ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
         return _augment_link_decision(_apply_shadow_noise_metadata(_make_candidate_decision(
             "B",
@@ -1150,49 +1152,23 @@ def _build_link_candidate_decision(url, anchor_text="", *, tier, sender_addr="",
             strong_signals=["baiwang_provider_family"],
             weak_signals=weak_signals + ["missing_strong_baiwang_download_signal"],
             link_group_key=build_link_group_key(url),
+            **triage_fields,
         ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
 
-    if has_document_hint:
-        return _augment_link_decision(_apply_shadow_noise_metadata(_make_candidate_decision(
-            "B",
-            "main_chain",
-            "B_LINK_DOCUMENT_HINT",
-            "url",
-            strong_signals=strong_signals,
-            weak_signals=weak_signals,
-            link_group_key=build_link_group_key(url),
-        ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
-
-    if has_billing_hint:
-        return _augment_link_decision(_apply_shadow_noise_metadata(_make_candidate_decision(
-            "B",
-            "main_chain",
-            "B_LINK_BILLING_HINT",
-            "url",
-            strong_signals=strong_signals,
-            weak_signals=weak_signals,
-            link_group_key=build_link_group_key(url),
-        ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
-
-    if tier in {1, 2, 3}:
-        return _augment_link_decision(_apply_shadow_noise_metadata(_make_candidate_decision(
-            "B",
-            "main_chain",
-            "B_LINK_TIER_CONFIDENCE",
-            "url",
-            strong_signals=strong_signals,
-            weak_signals=weak_signals,
-            link_group_key=build_link_group_key(url),
-        ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
-
+    action, reason_code = URL_HOST_CLASS_ROUTES.get(verdict.host_class) or (
+        ("main_chain", "B_LINK_DOCUMENT_HINT")
+        if verdict.link_hint
+        else ("retain_only", "B_NON_PROVIDER_LOW_CONFIDENCE_URL_RETAINED")
+    )
     return _augment_link_decision(_apply_shadow_noise_metadata(_make_candidate_decision(
         "B",
-        "retain_only",
-        "B_NON_PROVIDER_LOW_CONFIDENCE_URL_RETAINED",
+        action,
+        reason_code,
         "url",
         strong_signals=strong_signals,
         weak_signals=weak_signals,
         link_group_key=build_link_group_key(url),
+        **triage_fields,
     ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
 
 class EmailFetcher:
@@ -2495,6 +2471,8 @@ class EmailFetcher:
                             "url_path": decision.get("url_path", ""),
                             "provider_family": decision.get("provider_family", ""),
                             "provider_expected_fields": decision.get("provider_expected_fields", {}),
+                            "url_host_class": decision.get("url_host_class", ""),
+                            "url_triage_rule": decision.get("url_triage_rule", ""),
                         }
                         provider_group_state = provider_groups.get(provider_group_key, {})
                         if provider_group_key:

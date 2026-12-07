@@ -30,6 +30,17 @@ _SAFE_TOKEN_FIELDS = frozenset(
         "attachment_ext",
         "mime_content_type",
         "pdf_health_class",
+        "url_host_class",
+        "url_triage_rule",
+        "host_class",
+        "rule",
+        "route",
+        "verdict",
+        "dedupe",
+        "wrapped_by",
+        "target_host",
+        "final_host",
+        "final_host_class",
     }
 )
 _SAFE_COUNT_FIELDS = frozenset(
@@ -109,6 +120,7 @@ _HASH_FIELD_NAMES = {
     "fields": "fields_hash",
     "zip_context": "zip_context_hash",
     "prefilter_signals": "prefilter_signals_hash",
+    "url_key": "url_key_hash",
 }
 _DROP_FIELDS = frozenset(
     {
@@ -258,6 +270,8 @@ def sanitize_url_trace_record(record):
         sanitized["source_authority"] = sanitize_url_for_log(source_path)
 
     for key in (
+        "url_triage",
+        "extraction_result",
         "source_download_result",
         "naming_result",
         "combine_keys",

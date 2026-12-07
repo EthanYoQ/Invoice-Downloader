@@ -2874,6 +2874,7 @@ class InvoiceAppAPI:
         )
         from extraction_pipeline import ExtractionPipeline, SharedRuntimeRemoteExtractor
         from invoice_extractor import InvoiceExtractor
+        from url_triage import TriagedUrlRecovery
 
         candidates = CandidatePipeline().collect(attachments_info)
         output_state_dir = self._output_state_dir(save_path)
@@ -2911,8 +2912,14 @@ class InvoiceAppAPI:
             working_history=working_history,
             sidecar=sidecar,
             sidecar_lock=sidecar_lock,
-            converter_factory=lambda: BoundedUrlRecoveryClient(
-                staging_dir=self._active_staging_path(), timeout_ms=30000
+            converter_factory=lambda: TriagedUrlRecovery(
+                BoundedUrlRecoveryClient(
+                    staging_dir=self._active_staging_path(), timeout_ms=30000
+                ),
+                staging_dir=self._active_staging_path(),
+            ),
+            url_trace_sink=lambda document_id, payload: trace_store.set_fields(
+                document_id, url_triage=payload
             ),
         )
         remote = SharedRuntimeRemoteExtractor(

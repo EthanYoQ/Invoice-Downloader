@@ -9,7 +9,8 @@ from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit, urlunsplit
 
 from invoice_domain import DocumentIdentity
-from url_trace_sanitizer import build_url_history_key
+from url_classifier import normalize_url_key
+from url_trace_sanitizer import build_url_history_key, stable_hash
 
 
 class _FrozenList(tuple):
@@ -307,6 +308,19 @@ class CandidatePipeline:
         return candidates
 
 
+class _UrlFlight:
+    """同一次运行里同一个链接只抓一次；后到的候选等首个候选的结果。"""
+
+    def __init__(self, leader_document_id: str) -> None:
+        self.leader_document_id = leader_document_id
+        self.done = threading.Event()
+        self.fetched: dict[str, Any] = {"reason_code": "URL_DOWNLOAD_FAILED"}
+
+    @property
+    def succeeded(self) -> bool:
+        return bool(self.fetched.get("pdf_path"))
+
+
 class CandidatePreflight:
     """Serial qualification, recovery, dedupe, and pure-local extraction."""
 
@@ -319,6 +333,7 @@ class CandidatePreflight:
         sidecar: dict[str, dict[str, Any]],
         sidecar_lock: Any,
         converter_factory: Any,
+        url_trace_sink: Any = None,
     ) -> None:
         self.api = api
         self.extractor = extractor
@@ -329,6 +344,9 @@ class CandidatePreflight:
         self.seen_identities: set[str] = set()
         self.seen_history_keys: set[str] = set()
         self.seen_provider_groups: set[str] = set()
+        self.url_trace_sink = url_trace_sink
+        self._url_flights: dict[str, _UrlFlight] = {}
+        self._recovered_content: dict[str, str] = {}
         self._state_lock = threading.RLock()
 
     @staticmethod
@@ -343,6 +361,23 @@ class CandidatePreflight:
             artifact_path=candidate.source_path,
         )
 
+    @staticmethod
+    def _url_flight_key(candidate, legacy):
+        key = normalize_url_key(candidate.source_url or candidate.source_path)
+        provider_family = str(legacy.get("provider_family") or "").strip()
+        if not provider_family:
+            return key
+        expected = legacy.get("provider_expected_fields") or {}
+        return f"{key}|{provider_family}|{stable_hash(expected)}"
+
+    def _trace_url(self, candidate, payload):
+        if self.url_trace_sink is None:
+            return
+        try:
+            self.url_trace_sink(candidate.identity.document_id, dict(payload))
+        except Exception:
+            return
+
     def _recover_url(self, candidate, legacy):
         provider_group = str(legacy.get("provider_group_key") or "")
         with self._state_lock:
@@ -350,34 +385,66 @@ class CandidatePreflight:
                 return self.terminal(
                     candidate, "PROVIDER_GROUP_ALREADY_PROCESSED", status="duplicate"
                 )
-        converter = self.converter_factory()
-        self.api._append_log(
-            "抓取:",
-            f"正在启动无头浏览器抓取网页: {self.api._url_candidate_label(legacy)}",
-            "text-blue-400",
-        )
-        try:
-            results = converter.process_invoice_links(
-                candidate.source_path,
-                legacy.get("subject", "Link_Invoice"),
-                f"url_{candidate.sequence}",
-                return_metadata=True,
-                candidate_info=legacy,
-            )
-        except Exception:
-            return self._url_failure(candidate, legacy, "URL_DOWNLOAD_FAILED")
-        if not results:
-            return self._url_failure(candidate, legacy, "URL_DOWNLOAD_FAILED")
-        result = dict(results[0] or {})
-        if str(result.get("status") or "").lower() in {"failed", "skipped"}:
-            return self._url_failure(
+        key = self._url_flight_key(candidate, legacy)
+        with self._state_lock:
+            flight = self._url_flights.get(key)
+            is_leader = flight is None
+            if is_leader:
+                flight = self._url_flights[key] = _UrlFlight(
+                    candidate.identity.document_id
+                )
+        if not is_leader:
+            flight.done.wait()
+            self._trace_url(
                 candidate,
-                legacy,
-                str(result.get("reason_code") or "URL_DOWNLOAD_FAILED"),
+                {
+                    "dedupe": "follower",
+                    "url_key": key,
+                    "verdict": "reused_success" if flight.succeeded else "reused_failure",
+                    "reason_code": flight.fetched.get("reason_code", ""),
+                },
             )
-        pdf_path = str(result.get("pdf_path") or "")
-        if not pdf_path:
+            if flight.succeeded:
+                return self.terminal(
+                    candidate, "URL_ALREADY_RECOVERED_IN_RUN", status="duplicate"
+                )
+            return self._url_failure(
+                self._failure_candidate(candidate, legacy, flight.fetched),
+                legacy,
+                flight.fetched.get("reason_code") or "URL_DOWNLOAD_FAILED",
+            )
+        try:
+            flight.fetched = self._fetch_url(candidate, legacy)
+        finally:
+            flight.done.set()
+        fetched = flight.fetched
+        self._trace_url(
+            candidate,
+            {
+                **dict(fetched.get("url_triage") or {}),
+                "dedupe": "leader",
+                "url_key": key,
+                "reason_code": fetched.get("reason_code", ""),
+            },
+        )
+        if not flight.succeeded:
+            return self._url_failure(
+                self._failure_candidate(candidate, legacy, fetched),
+                legacy,
+                fetched.get("reason_code") or "URL_DOWNLOAD_FAILED",
+            )
+        pdf_path = fetched["pdf_path"]
+        try:
+            content_hash = _stream_sha256(pdf_path)
+        except OSError:
             return self._url_failure(candidate, legacy, "URL_DOWNLOAD_FAILED")
+        with self._state_lock:
+            first_key = self._recovered_content.setdefault(content_hash, key)
+        if first_key != key:
+            return self.terminal(
+                candidate, "URL_CONTENT_DUPLICATE_IN_RUN", status="duplicate"
+            )
+        result = fetched["result"]
         legacy.update(
             {
                 "filepath": pdf_path,
@@ -390,6 +457,46 @@ class CandidatePreflight:
             }
         )
         return pdf_path
+
+    @staticmethod
+    def _failure_candidate(candidate, legacy, fetched):
+        """包装链接解出平台地址后失败，按平台口径（unresolved，可重试）收尾。"""
+        family = str(fetched.get("provider_family") or "").strip()
+        if not family or legacy.get("provider_family"):
+            return candidate
+        return replace(candidate, metadata={**legacy, "provider_family": family})
+
+    def _fetch_url(self, candidate, legacy):
+        converter = self.converter_factory()
+        self.api._append_log(
+            "抓取:",
+            f"正在获取网页发票: {self.api._url_candidate_label(legacy)}",
+            "text-blue-400",
+        )
+        try:
+            results = converter.process_invoice_links(
+                candidate.source_path,
+                legacy.get("subject", "Link_Invoice"),
+                f"url_{candidate.sequence}",
+                return_metadata=True,
+                candidate_info=legacy,
+            )
+        except Exception:
+            return {"reason_code": "URL_DOWNLOAD_FAILED"}
+        if not results:
+            return {"reason_code": "URL_DOWNLOAD_FAILED"}
+        result = dict(results[0] or {})
+        failure = {
+            "reason_code": "URL_DOWNLOAD_FAILED",
+            "provider_family": str(result.get("provider_family") or ""),
+            "url_triage": dict(result.get("url_triage") or {}),
+        }
+        if str(result.get("status") or "").lower() in {"failed", "skipped"}:
+            return {**failure, "reason_code": str(result.get("reason_code") or "URL_DOWNLOAD_FAILED")}
+        pdf_path = str(result.get("pdf_path") or "")
+        if not pdf_path:
+            return failure
+        return {"pdf_path": pdf_path, "result": result, "url_triage": failure["url_triage"]}
 
     def _url_failure(self, candidate, legacy, reason_code):
         from extraction_pipeline import normalize_url_terminal_outcome
@@ -423,6 +530,13 @@ class CandidatePreflight:
             self.seen_history_keys.discard(compatibility_key)
             self.working_history.discard(canonical_id)
             self.working_history.discard(compatibility_key)
+            if candidate.identity.source_kind == "url":
+                flight_key = self._url_flight_key(candidate, candidate.to_legacy())
+                flight = self._url_flights.get(flight_key)
+                if flight is not None and flight.done.is_set() and (
+                    not flight.succeeded or flight.leader_document_id == canonical_id
+                ):
+                    self._url_flights.pop(flight_key, None)
         with self.sidecar_lock:
             self.sidecar.pop(canonical_id, None)
         return True
