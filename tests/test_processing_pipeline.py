@@ -1392,6 +1392,106 @@ def test_processing_session_provider_retry_wait_is_cancellable(tmp_path, monkeyp
     assert sleep_calls and max(sleep_calls) <= 0.25
 
 
+@pytest.mark.parametrize(
+    ("batch_seconds_after_failure", "expected_wait"),
+    [(15.0, 5.0), (25.0, 0.0)],
+    ids=("failure-late-in-batch", "failure-early-in-batch"),
+)
+def test_provider_retry_cooldown_counts_from_the_failure_not_the_batch_end(
+    tmp_path, monkeypatch, batch_seconds_after_failure, expected_wait
+):
+    from deferred_url_recovery import DeferredUrlRecoveryScheduler
+
+    provider, other = CandidatePipeline().collect(
+        [
+            {
+                "filepath": "https://provider.example/invoice",
+                "email_id": "mail-1",
+                "provider_family": "nuonuo_scan_invoice",
+                "provider_expected_fields": {"invoice_number": "26110000000000000001"},
+            },
+            {"filepath": "https://other.example/page", "email_id": "mail-2"},
+        ]
+    )
+    clock = {"now": 1000.0}
+    waited = []
+
+    def fake_sleep(seconds):
+        waited.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr("app_api.time.monotonic", lambda: clock["now"])
+    monkeypatch.setattr("app_api.time.sleep", fake_sleep)
+
+    class FakePipeline:
+        retry_attempts = 0
+
+        def extract(self, batch, **_progress):
+            outcomes = []
+            for candidate in batch:
+                if candidate is other:
+                    clock["now"] += batch_seconds_after_failure
+                    outcomes.append(ExtractionOutcome.unresolved(candidate, "URL_NOISE_HOST_SKIPPED"))
+                else:
+                    outcomes.append(
+                        ExtractionOutcome.unresolved(candidate, "URL_RECOVERY_DEADLINE_EXCEEDED")
+                    )
+            return outcomes
+
+        def retry_current_run_failures(self, batch):
+            self.retry_attempts += 1
+            return [
+                ExtractionOutcome.resolved(
+                    candidate,
+                    {"info_json": {"InvoiceNumber": "26110000000000000001", "is_invoice": True, "Type": "餐饮"}},
+                )
+                for candidate in batch
+            ]
+
+    class TraceStore:
+        def set_fields(self, *_args, **_kwargs):
+            return None
+
+        def get_record(self, _document_id):
+            return {}
+
+    class ApiStub:
+        _stop_requested = False
+
+        def _safe_emit_stage_event(self, *_args):
+            return None
+
+        def _mark_output_run_state(self, *_args, **_kwargs):
+            return None
+
+        def _commit_output_state(self, *_args):
+            return None
+
+    pipeline = FakePipeline()
+    session = _ProcessingPipelineSession(
+        api=ApiStub(),
+        candidates=[provider, other],
+        pipeline=pipeline,
+        archive_service=ArchiveService(writer=lambda _outcome, _root: str(tmp_path / "invoice.pdf")),
+        save_path=str(tmp_path),
+        output_state_dir=str(tmp_path / "state"),
+        working_history=set(),
+        business_records={},
+        sidecar={},
+        trace_store=TraceStore(),
+        provider_retry_delay_seconds=20,
+        url_recovery_scheduler=DeferredUrlRecoveryScheduler(max_workers=1),
+    )
+
+    try:
+        session.archive(session.extract())
+    except ProcessingLoopFailure:
+        pass
+
+    assert pipeline.retry_attempts == 1
+    assert sum(waited) == pytest.approx(expected_wait)
+
+
 def test_archive_event_sink_failure_does_not_hide_report_or_later_outcomes(tmp_path: Path):
     events = 0
 
