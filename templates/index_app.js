@@ -1149,7 +1149,7 @@ function ProcessingPage({ onOpenDisclaimer }) {
         : completed
             ? "处理完成，正在打开结果分析"
             : progressState.is_running
-                ? "正在处理"
+                ? (progressState.stop_requested ? "正在停止" : "正在处理")
                 : "当前没有运行中的任务";
 
     useEffect(() => {
@@ -1353,6 +1353,11 @@ function TableCard({ title, count, unit, extra, columns, rows, emptyText, render
     );
 }
 
+// 后端部分记录的 reason 是内部原因代码，界面改显示可读的处理状态，代码留在悬停提示里。
+function readableReason(item) {
+    return /^[A-Z0-9_]+$/.test(item.reason) ? item.status : item.reason;
+}
+
 const PENDING_COLUMNS = [
     { label: "分类", width: "112px" },
     { label: "日期", width: "108px" },
@@ -1552,7 +1557,7 @@ function AnalysisPage({ onOpenDisclaimer }) {
                         <td><span className={joinClasses("tag", resolveGroupTone(item.groupKey))}>{item.groupLabel}</span></td>
                         <td className="num">{item.date}</td>
                         <td title={item.merchant}>{item.merchant}</td>
-                        <td title={item.reason}>{item.reason}</td>
+                        <td title={item.reason}>{readableReason(item)}</td>
                         <td className="is-file mono" title={item.path}>{item.path ? item.fileName : "--"}</td>
                     </tr>
                 )}
