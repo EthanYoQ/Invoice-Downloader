@@ -762,7 +762,7 @@ function endHTML() {
             quota: { h1: "额度用完了", kind: "is-err", icon: "error", line: "充值或换 Key 后重新拉取", raw: p.quota_message },
             failed: { h1: String(p.status_text || "").length <= 14 ? safeText(p.status_text, "拉取失败") : "拉取失败", kind: "is-err", icon: "error", line: failLine(`${p.status_text || ""} ${p.last_error || ""}`), raw: [String(p.status_text || "").length > 14 ? p.status_text : "", p.last_error].filter(Boolean).join(" · ") },
         }[st];
-        const dl = num(((p.stages || {}).download || {}).done);
+        const dl = num(((r.stages || {}).download || {}).done);
         return `<div class="home" data-key="end-${st}"><div class="home-in"><div class="home-head"><div><h1>${esc(E.h1)}</h1>${lockline(took)}</div></div>
       <div class="notice ${E.kind}">${ic(E.icon)}<span class="t"><b>${E.line}</b></span>${E.raw ? fold("详细信息", `<p class="fold">${esc(E.raw)}</p>`) : ""}</div>
       <div class="totals"><div><b>${num(stats.emails)}</b><small>封已扫描</small></div><div><b>${dl}</b><small>封已下载</small></div><div><b>${t.archived + t.nonTarget}</b><small>张已归档</small></div><div><b>${num(stats.errors)}</b><small>条异常</small></div></div>
@@ -899,18 +899,21 @@ function endStateOf(p) {
     if (p.stop_requested || p.status_text === "已安全停止") return "stopped";
     return "done";
 }
-async function pollResults() {
+function pollResults() {
     const run = S.run;
-    if (run.resBusy) return;
-    run.resBusy = true;
-    try {
-        run.results = await callApi("get_results");
-    } catch (error) {
-        report("读取结果失败", error);
-        render();
-    } finally {
-        run.resBusy = false;
+    if (!run.resPromise) {
+        run.resPromise = (async () => {
+            try {
+                run.results = await callApi("get_results");
+            } catch (error) {
+                report("读取结果失败", error);
+                render();
+            } finally {
+                run.resPromise = null;
+            }
+        })();
     }
+    return run.resPromise;
 }
 async function pollProgress() {
     const run = S.run;
@@ -926,10 +929,12 @@ async function pollProgress() {
         run.progBusy = false;
     }
     if (!p || S.run !== run || !busy()) return;
-    S.run.prog = p;
+    run.prog = p;
+    if (Object.keys(p.stages || {}).length) run.stages = p.stages;
     if (!p.is_running && ["completed", "failed"].includes(p.run_state)) {
         stopPolling();
         run.st = "ending";
+        await run.resPromise;
         await pollResults();
         run.st = endStateOf(p);
         if (S.run.st === "done") { const t = tally(S.run.results); S.lastRun = { at: TODAY, count: t.archived, output: t.output }; }
@@ -1041,7 +1046,7 @@ const ACTS = {
         return false;
     },
     goHome() { if (S.editing) ACTS.cancelEdit(); },
-    edit(el) { const id = el.dataset.step; S.snap = JSON.stringify(S[id]); S.editing = id; S.step = id; S.guideTab = S[id].st === "fail" ? "fix" : "steps"; if (!busy() && S.run.st !== "idle") S.run = { st: "idle" }; },
+    edit(el) { if (S.editing) ACTS.cancelEdit(); const id = el.dataset.step; S.snap = JSON.stringify(S[id]); S.editing = id; S.step = id; S.guideTab = S[id].st === "fail" ? "fix" : "steps"; },
     cancelEdit() { const id = S.editing, seq = S[id].seq; S[id] = JSON.parse(S.snap); if ("seq" in S[id]) S[id].seq = seq + 1; S.editing = false; },
     saveEdit() { const id = S.editing; if (id === "company" || id === "save") { if (id === "save" && !S.save.dir) { S.save.err = true; return; } S[id].st = "ok"; } S.editing = false; },
     recheck() {
