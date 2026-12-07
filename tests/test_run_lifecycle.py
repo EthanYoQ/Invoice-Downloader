@@ -63,7 +63,7 @@ def test_blocked_cleanup_keeps_run_finalizing_and_rejects_second_run(tmp_path):
     assert handle.state is RunState.FINALIZING
     assert lifecycle.can_begin is False
     with pytest.raises(RuntimeError, match="finalizing"):
-        handle.advance(RunState.ARCHIVING)
+        handle.advance(RunState.PROCESSING)
     assert handle.state is RunState.FINALIZING
     with pytest.raises(RuntimeError, match="already active"):
         lifecycle.begin("run-2", tmp_path / "run-2")
@@ -162,12 +162,12 @@ def test_advance_validation_and_mutation_are_atomic_under_interleaving(tmp_path)
     scanning.start()
     assert released_once.wait(1)
 
-    handle.advance(RunState.EXTRACTING)
+    handle.advance(RunState.PROCESSING)
     resume_scanning.set()
     scanning.join(1)
 
     assert not scanning.is_alive()
-    assert handle.state is RunState.EXTRACTING
+    assert handle.state is RunState.PROCESSING
 
 
 def test_snapshot_preserves_primary_and_ordered_finalizer_failures(tmp_path):
@@ -866,7 +866,7 @@ def test_unresolved_mailbox_input_reaches_one_failed_terminal_after_readable_wor
         def fetch_emails_by_date(self, **kwargs):
             return [b"1", b"2"]
 
-        def extract_attachments(self, _email_ids):
+        def extract_attachments(self, _email_ids, on_email=None):
             (self.staging_dir / "readable-preserved.pdf").write_bytes(b"readable")
             raise UnresolvedMailboxInputError([b"2"])
 
@@ -1226,7 +1226,7 @@ def test_worker_paths_finalize_before_one_terminal_event(
                 api._stop_requested = True
             return [] if mode in {"cancel", "zero"} else [b"1"]
 
-        def extract_attachments(self, email_ids):
+        def extract_attachments(self, email_ids, on_email=None):
             return []
 
         def disconnect(self):
@@ -1292,7 +1292,7 @@ def test_processing_loop_internal_exception_reaches_worker_failed_terminal_once(
         def fetch_emails_by_date(self, **kwargs):
             return [b"1"]
 
-        def extract_attachments(self, email_ids):
+        def extract_attachments(self, email_ids, on_email=None):
             api._is_running = False
             api.logs = RaisingLogList(api.logs)
             return [

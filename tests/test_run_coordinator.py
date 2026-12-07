@@ -204,20 +204,13 @@ def _make_dependencies(calls, *, archive_report=None, cancel=lambda: False):
         calls.append("scan")
         return ["mail"]
 
-    def candidates(messages, _request):
+    def process(active_session, messages, _request):
+        assert active_session is session
         assert messages == ["mail"]
-        calls.append("candidate")
-        return ["candidate"]
-
-    def extract(items, _request):
-        assert items == ["candidate"]
-        calls.append("extract")
-        return ["outcome"]
-
-    def archive(outcomes, _request):
-        assert outcomes == ["outcome"]
-        calls.append("archive")
-        return archive_report or SimpleNamespace(can_complete=True, archived_count=1)
+        calls.append("process")
+        return archive_report or SimpleNamespace(
+            can_complete=True, archived_count=1, terminal_count=3
+        )
 
     report_service = ReportService(
         report_callback=lambda _context, _result: calls.append("report"),
@@ -228,9 +221,7 @@ def _make_dependencies(calls, *, archive_report=None, cancel=lambda: False):
     return RunDependencies(
         connect=connect,
         scan=scan,
-        candidate=candidates,
-        extract=extract,
-        archive=archive,
+        process=process,
         report_service=report_service,
         cancel_requested=cancel,
     )
@@ -288,7 +279,7 @@ def test_stop_during_archive_failure_stays_failed_and_releases_next_run(tmp_path
     finalizers = []
     events = []
 
-    def archive(_outcomes, _request):
+    def process(_session, _emails, _request):
         nonlocal stopped
         stopped = True
         raise ArchiveIncompleteError("archive write failed")
@@ -296,9 +287,7 @@ def test_stop_during_archive_failure_stays_failed_and_releases_next_run(tmp_path
     dependencies = RunDependencies(
         connect=lambda _request: object(),
         scan=lambda *_args: ["mail"],
-        candidate=lambda *_args: ["candidate"],
-        extract=lambda *_args: ["outcome"],
-        archive=archive,
+        process=process,
         cancel_requested=lambda: stopped,
         report_service=ReportService(
             disconnect_callback=lambda *_args: finalizers.append("disconnect"),
@@ -318,7 +307,7 @@ def test_stop_during_archive_failure_stays_failed_and_releases_next_run(tmp_path
     assert lifecycle.can_begin
 
     stopped = False
-    dependencies.archive = lambda *_args: SimpleNamespace(can_complete=True, archived_count=1)
+    dependencies.process = lambda *_args: SimpleNamespace(can_complete=True, archived_count=1)
     next_request = RunRequest("next-archive", "2026-06-01", "2026-06-13", str(tmp_path), "", "account", "qq")
     assert _run_reserved(coordinator, next_request, tmp_path / "staging-2").state is RunState.COMPLETED
     assert finalizers == ["disconnect", "cleanup", "disconnect", "cleanup"]
@@ -337,10 +326,10 @@ def test_coordinator_runs_real_stages_and_finalizers_before_completed(tmp_path: 
 
     result = _run_reserved(coordinator, request, tmp_path / "staging")
 
-    assert calls == ["connect", "scan", "candidate", "extract", "archive", "report", "disconnect", "cleanup"]
+    assert calls == ["connect", "scan", "process", "report", "disconnect", "cleanup"]
     assert result.state is RunState.COMPLETED
     assert result.email_count == 1
-    assert result.candidate_count == 1
+    assert result.outcome_count == 3
     assert result.archive_report.archived_count == 1
     snapshot = store.snapshot()
     assert snapshot["run_state"] == "completed"
@@ -358,9 +347,7 @@ def test_zero_mail_skips_pipeline_but_still_finalizes(tmp_path: Path):
     deps = RunDependencies(
         connect=lambda _request: calls.append("connect") or object(),
         scan=lambda _session, _request: calls.append("scan") or [],
-        candidate=lambda *_args: pytest.fail("candidate must be skipped"),
-        extract=lambda *_args: pytest.fail("extract must be skipped"),
-        archive=lambda *_args: pytest.fail("archive must be skipped"),
+        process=lambda *_args: pytest.fail("processing must be skipped"),
         report_service=ReportService(
             report_callback=lambda *_args: calls.append("report"),
             disconnect_callback=lambda *_args: calls.append("disconnect"),
@@ -377,7 +364,7 @@ def test_zero_mail_skips_pipeline_but_still_finalizes(tmp_path: Path):
     assert calls == ["connect", "scan", "report", "disconnect", "cleanup"]
 
 
-@pytest.mark.parametrize("stop_after", ["connect", "scan", "candidate", "extract"])
+@pytest.mark.parametrize("stop_after", ["connect", "scan"])
 def test_stop_at_each_boundary_prevents_later_side_effects(tmp_path: Path, stop_after: str):
     from report_service import ReportService
     from run_coordinator import RunCoordinator, RunDependencies, RunRequest
@@ -398,9 +385,7 @@ def test_stop_at_each_boundary_prevents_later_side_effects(tmp_path: Path, stop_
     deps = RunDependencies(
         connect=stage("connect", object()),
         scan=stage("scan", ["mail"]),
-        candidate=stage("candidate", ["candidate"]),
-        extract=stage("extract", ["outcome"]),
-        archive=stage("archive", SimpleNamespace(can_complete=True, archived_count=1)),
+        process=stage("process", SimpleNamespace(can_complete=True, archived_count=1)),
         report_service=ReportService(
             report_callback=lambda *_args: calls.append("report"),
             disconnect_callback=lambda *_args: calls.append("disconnect"),
@@ -415,13 +400,13 @@ def test_stop_at_each_boundary_prevents_later_side_effects(tmp_path: Path, stop_
 
     assert result.state is RunState.COMPLETED
     assert result.cancelled is True
-    stage_order = ["connect", "scan", "candidate", "extract", "archive"]
+    stage_order = ["connect", "scan", "process"]
     assert calls[: stage_order.index(stop_after) + 1] == stage_order[: stage_order.index(stop_after) + 1]
     assert not any(name in calls for name in stage_order[stage_order.index(stop_after) + 1 :])
     assert calls[-3:] == ["report", "disconnect", "cleanup"]
 
 
-@pytest.mark.parametrize("broken_stage", ["connect", "scan", "candidate", "extract", "archive"])
+@pytest.mark.parametrize("broken_stage", ["connect", "scan", "process"])
 def test_stage_exception_maps_to_one_failed_without_completed(tmp_path: Path, broken_stage: str):
     from report_service import ReportService
     from run_coordinator import RunCoordinator, RunDependencies, RunRequest
@@ -441,9 +426,7 @@ def test_stage_exception_maps_to_one_failed_without_completed(tmp_path: Path, br
     deps = RunDependencies(
         connect=stage("connect", object()),
         scan=stage("scan", ["mail"]),
-        candidate=stage("candidate", ["candidate"]),
-        extract=stage("extract", ["outcome"]),
-        archive=stage("archive", SimpleNamespace(can_complete=True, archived_count=1)),
+        process=stage("process", SimpleNamespace(can_complete=True, archived_count=1)),
         report_service=ReportService(),
     )
     lifecycle = RunLifecycle()
@@ -664,6 +647,7 @@ def test_app_api_progress_snapshot_is_independent_and_keeps_exact_frontend_shape
         "phase",
         "phase_done",
         "phase_total",
+        "stages",
         "elapsed_seconds",
     }
     assert second["logs"][0]["msg"] == "safe"

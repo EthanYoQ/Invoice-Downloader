@@ -203,9 +203,7 @@ def test_production_facade_records_lineage_before_cleanup_and_finalizes_atomical
     dependencies = RunDependencies(
         connect=lambda _request: object(),
         scan=lambda *_args: ["mail"],
-        candidate=lambda *_args: [candidate],
-        extract=lambda *_args: [outcome],
-        archive=lambda *_args: archive,
+        process=lambda *_args: archive,
         report_service=report,
     )
     state = RunStateStore()
@@ -463,9 +461,7 @@ def test_failed_lineage_capture_preserves_staging_instead_of_cleaning(tmp_path: 
     dependencies = RunDependencies(
         connect=lambda _request: object(),
         scan=lambda *_args: ["mail"],
-        candidate=lambda *_args: [candidate],
-        extract=lambda *_args: [outcome],
-        archive=lambda *_args: archive,
+        process=lambda *_args: archive,
         report_service=report,
     )
     state = RunStateStore()
@@ -546,9 +542,7 @@ def test_missing_revision_fails_run_releases_handle_and_preserves_staging(
     dependencies = RunDependencies(
         connect=lambda _request: object(),
         scan=lambda *_args: ["mail"],
-        candidate=lambda *_args: [candidate],
-        extract=lambda *_args: [outcome],
-        archive=lambda *_args: archive,
+        process=lambda *_args: archive,
         report_service=report,
     )
     state = RunStateStore()
@@ -712,9 +706,7 @@ def _capture_deadline_fixture(
     dependencies = RunDependencies(
         connect=lambda _request: object(),
         scan=lambda *_args: ["mail"],
-        candidate=lambda *_args: [candidate],
-        extract=lambda *_args: [outcome],
-        archive=lambda *_args: archive,
+        process=lambda *_args: archive,
         report_service=report,
     )
     state = RunStateStore()
