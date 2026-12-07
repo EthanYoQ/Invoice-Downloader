@@ -118,7 +118,10 @@ class EmailFetcherImapFilterTests(unittest.TestCase):
         result = self._fetcher(mail).fetch_emails_by_date("2026-06-01", "2026-06-14")
 
         self.assertEqual(mail.uid_calls[0], ("SEARCH", (None, "ALL")))
-        header_calls = [call for call in mail.uid_calls if call[0] == "FETCH"]
+        header_calls = [
+            call for call in mail.uid_calls
+            if call[0] == "FETCH" and "HEADER.FIELDS" in call[1][1]
+        ]
         self.assertEqual(len(header_calls), 1)
         self.assertNotIn(b"5", result)
         self.assertNotIn(b"7", result)
