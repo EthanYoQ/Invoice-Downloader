@@ -212,6 +212,26 @@ class EmailFetcherImapFilterTests(unittest.TestCase):
         self.assertEqual(len(result), 205)
         self.assertEqual({item["email_id"] for item in result}, {str(uid) for uid in range(1, 206)})
 
+    def test_extract_attachments_reports_download_progress_per_message(self):
+        from run_progress import Phase
+
+        messages = {
+            str(uid).encode(): build_attachment_message(
+                sender="billing@example.com",
+                subject=f"Invoice {uid}",
+                body="Attached invoice",
+                filename=f"invoice-{uid}.pdf",
+            )
+            for uid in range(1, 31)
+        }
+        fetcher = self._fetcher(FakeUidMail(messages))
+        reports = []
+        fetcher.phase_progress = lambda phase, done, total: reports.append((phase, done, total))
+
+        fetcher.extract_attachments(list(messages))
+
+        self.assertEqual(reports, [(Phase.DOWNLOAD, done, 30) for done in range(31)])
+
     def test_extract_attachments_retries_only_uid_missing_from_batch_metadata(self):
         messages = {
             str(uid).encode(): build_attachment_message(

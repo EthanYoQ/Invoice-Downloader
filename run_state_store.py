@@ -5,6 +5,8 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
+from run_progress import Phase, phase_progress
+
 
 _TERMINAL_STATES = {"completed", "failed"}
 
@@ -22,6 +24,8 @@ class RunStateStore:
         self._state_sink = state_sink
         self._terminal = False
         self._terminal_reason = ""
+        self._started_at: float | None = None
+        self._finished_at: float | None = None
         self._state = self._initial_state("")
 
     @staticmethod
@@ -42,6 +46,9 @@ class RunStateStore:
             "can_stop": False,
             "quota_exhausted": False,
             "quota_message": "",
+            "phase": "",
+            "phase_done": 0,
+            "phase_total": 0,
         }
 
     def _emit(self, snapshot: dict[str, Any]) -> None:
@@ -61,6 +68,10 @@ class RunStateStore:
             callback(copy.deepcopy(snapshot))
         except Exception:
             return
+
+    def _start_clock_if_running(self) -> None:
+        if self._started_at is None and self._state["is_running"]:
+            self._started_at = time.monotonic()
 
     @property
     def terminal_reason(self) -> str:
@@ -84,6 +95,9 @@ class RunStateStore:
             self._state["can_stop"] = self._state["run_state"] == "running"
             self._terminal = False
             self._terminal_reason = ""
+            self._started_at = None
+            self._finished_at = None
+            self._start_clock_if_running()
             snapshot = copy.deepcopy(self._state)
             self._sync_state_sink(snapshot)
         self._emit(snapshot)
@@ -103,10 +117,17 @@ class RunStateStore:
         error_invoices: list[Mapping[str, Any]] | None = None,
         categories: list[str] | set[str] | tuple[str, ...] | None = None,
         logs: list[Mapping[str, Any]] | None = None,
+        phase: Phase | None = None,
+        phase_done: int = 0,
+        phase_total: int = 0,
     ) -> None:
         with self._lock:
             if self._terminal:
                 return
+            if phase is not None:
+                self._state["phase"] = phase.name
+                self._state["phase_done"] = int(phase_done)
+                self._state["phase_total"] = int(phase_total)
             if progress is not None:
                 bounded = max(0, min(100, int(progress)))
                 self._state["progress"] = max(int(self._state["progress"]), bounded)
@@ -116,6 +137,7 @@ class RunStateStore:
                 normalized = str(run_state)
                 self._state["run_state"] = normalized
                 self._state["is_running"] = normalized in {"running", "finalizing"}
+                self._start_clock_if_running()
             if last_error is not None:
                 self._state["last_error"] = str(last_error)
             if stop_requested is not None:
@@ -142,6 +164,23 @@ class RunStateStore:
             snapshot = copy.deepcopy(self._state)
             self._sync_state_sink(snapshot)
         self._emit(snapshot)
+
+    def report_phase(self, phase: Phase, done: int = 0, total: int | None = None) -> None:
+        progress, status_text = phase_progress(phase, done, total)
+        self.update(
+            progress=progress,
+            status_text=status_text,
+            phase=phase,
+            phase_done=done,
+            phase_total=total or 0,
+        )
+
+    def elapsed_seconds(self) -> float:
+        with self._lock:
+            if self._started_at is None:
+                return 0.0
+            end = self._finished_at if self._finished_at is not None else time.monotonic()
+            return round(end - self._started_at, 1)
 
     def append_log(self, level: str, message: str, color: str = "text-slate-700") -> None:
         with self._lock:
@@ -216,6 +255,7 @@ class RunStateStore:
             elif self._state["progress"] >= 100:
                 self._state["progress"] = 99
             self._terminal = True
+            self._finished_at = time.monotonic()
             snapshot = copy.deepcopy(self._state)
             self._sync_state_sink(snapshot)
         self._emit(snapshot)
@@ -239,4 +279,5 @@ class RunStateStore:
         snapshot["build_identity"] = copy.deepcopy(dict(build_identity or {}))
         snapshot["raw_date_range"] = str(raw_date_range or "")
         snapshot["imap_query_range"] = str(imap_query_range or "")
+        snapshot["elapsed_seconds"] = self.elapsed_seconds()
         return snapshot

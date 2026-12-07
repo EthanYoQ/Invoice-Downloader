@@ -245,8 +245,6 @@ class ExtractionPipeline:
         self,
         candidates: Iterable[DocumentCandidate],
         *,
-        progress_offset: int = 0,
-        progress_total: int | None = None,
         _emit_progress_events: bool = True,
     ) -> list[ExtractionOutcome]:
         ordered = [
@@ -257,15 +255,8 @@ class ExtractionPipeline:
             )
         ]
         batch_total = len(ordered)
-        progress_offset = max(0, int(progress_offset))
-        minimum_total = progress_offset + batch_total
-        overall_total = (
-            minimum_total
-            if progress_total is None
-            else max(minimum_total, int(progress_total))
-        )
         if _emit_progress_events:
-            self._emit_progress(progress_offset, overall_total)
+            self._emit_progress(0, batch_total)
         outcomes: dict[int, ExtractionOutcome] = {}
         unresolved: list[tuple[int, DocumentCandidate]] = []
         completed = 0
@@ -290,7 +281,7 @@ class ExtractionPipeline:
                 except Exception:
                     pass
             if _emit_progress_events:
-                self._emit_progress(progress_offset + completed, overall_total)
+                self._emit_progress(completed, batch_total)
 
         def stopped(candidate: DocumentCandidate) -> ExtractionOutcome:
             return ExtractionOutcome(

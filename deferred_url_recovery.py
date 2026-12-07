@@ -143,20 +143,13 @@ class DeferredUrlRecoveryScheduler:
         candidates: Iterable[DocumentCandidate],
         recover_one: Callable[[DocumentCandidate], ExtractionOutcome],
         *,
-        progress_offset: int = 0,
-        progress_total: int | None = None,
         emit_progress: bool = True,
     ) -> list[ExtractionOutcome]:
         groups = self._group_candidates(candidates)
         candidate_count = sum(len(group.candidates) for group in groups)
-        progress_offset = max(0, int(progress_offset))
-        minimum_total = progress_offset + candidate_count
-        overall_total = (
-            minimum_total
-            if progress_total is None
-            else max(minimum_total, int(progress_total))
-        )
         if not groups:
+            if emit_progress:
+                self._emit_progress(0, 0)
             return []
 
         queued = deque(groups)
@@ -169,7 +162,7 @@ class DeferredUrlRecoveryScheduler:
                 outcomes.append(outcome)
                 completed += 1
                 if emit_progress:
-                    self._emit_progress(progress_offset + completed, overall_total)
+                    self._emit_progress(completed, candidate_count)
 
         def cancel_queued() -> None:
             while queued:
