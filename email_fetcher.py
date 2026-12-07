@@ -1185,7 +1185,8 @@ class EmailFetcher:
         self.progress_callback = progress_callback
         self.phase_progress = phase_progress
         self.mail = None
-        self._deferred_date_window = (None, None, frozenset())
+        self._scanner = None
+        self._deferred_date_window = ("", None, None, frozenset())
         self.date_rejected_after_download = 0
         self._abort_requested = False
         self.certificate_error = False
@@ -1347,12 +1348,16 @@ class EmailFetcher:
         )
 
     def _mailbox_scanner(self):
-        return MailboxScanner(
-            self.mail,
-            diagnostic_callback=self._emit_mailbox_scan_diagnostic,
-            progress_callback=lambda done, total: self._report_phase(Phase.SCAN, done, total),
-            reconnect=self._reconnect,
-        )
+        # 同一个扫描器记着选中的邮箱和它的 UIDVALIDITY，逐封重试与后续批次都靠它重连到同一个邮箱。
+        if self._scanner is None:
+            self._scanner = MailboxScanner(
+                self.mail,
+                diagnostic_callback=self._emit_mailbox_scan_diagnostic,
+                progress_callback=lambda done, total: self._report_phase(Phase.SCAN, done, total),
+                reconnect=self._reconnect,
+            )
+        self._scanner.mail = self.mail
+        return self._scanner
 
     def _reconnect(self, mailbox):
         """给 MailboxScanner 用：换一条新连接并重新选中邮箱。已要求停止时返回 None。"""
@@ -1498,6 +1503,7 @@ class EmailFetcher:
             self.disconnect()
             raise
         self._deferred_date_window = (
+            mailbox,
             since,
             before,
             frozenset(ref.uid for ref in refs if ref.date_deferred),
@@ -1885,7 +1891,9 @@ class EmailFetcher:
         results = []
         ordered_email_ids = MailboxScanner.normalize_uids(email_ids)
         unresolved_email_ids = []
-        window_since, window_before, deferred_uids = self._deferred_date_window
+        window_mailbox, window_since, window_before, deferred_uids = self._deferred_date_window
+        if window_mailbox != mailbox:
+            deferred_uids = frozenset()
         self.date_rejected_after_download = 0
 
         def stage_candidate_file(base_dir, filename, payload):

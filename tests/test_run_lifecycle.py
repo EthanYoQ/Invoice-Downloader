@@ -1036,6 +1036,8 @@ def test_real_imap_fetch_disconnect_reaches_run_terminal(
 
         def uid(self, command, uid_set, query):
             assert command == "FETCH"
+            if query == MailboxScanner.SIZE_QUERY:
+                return "OK", []
             fetch_calls.append((uid_set, query))
             if phase == "retry" and len(fetch_calls) == 1:
                 return "OK", [b"malformed payload"]
@@ -1089,6 +1091,7 @@ def test_real_imap_fetch_disconnect_reaches_run_terminal(
     reconnects = 0 if stop_requested else MailboxScanner.MAX_RECONNECTS
     assert disconnects == [True] * (1 + reconnects)
     assert len(fetch_calls) == (2 if phase == "retry" else 1) + reconnects
+    assert set(fetch_calls) == {(b"1", MailboxScanner.MESSAGE_QUERY)}
 
 
 def test_actual_post_fetch_processing_exception_reaches_unresolved_failed_terminal(

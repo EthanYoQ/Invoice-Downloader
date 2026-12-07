@@ -51,7 +51,8 @@ def _bound_imap_reads(
     timeout_seconds: float,
     date_from: str,
     date_to: str,
-) -> dict[str, bool]:
+    state: dict[str, bool],
+) -> None:
     """Bound IMAP reads and replace all-mail search with a server-narrowed candidate window."""
     mail = getattr(fetcher, "mail", None)
     socket_handle = getattr(mail, "sock", None)
@@ -64,7 +65,6 @@ def _bound_imap_reads(
     except OSError as exc:
         raise ImapFetchTimeout("IMAP read timeout cannot be configured") from exc
 
-    state = {"timed_out": False}
     search_start, search_end = _server_search_window(date_from, date_to)
 
     def close_on_deadline() -> None:
@@ -103,6 +103,31 @@ def _bound_imap_reads(
             deadline.cancel()
 
     mail.uid = bounded_uid
+
+
+def _bound_fetcher_reads(
+    fetcher: Any,
+    timeout_seconds: float,
+    date_from: str,
+    date_to: str,
+) -> dict[str, bool]:
+    """Bound reads on the current connection and on every reconnect the engine opens.
+
+    A read that outlives the deadline ends the scan instead of reconnecting.
+    """
+    state = {"timed_out": False}
+    _bound_imap_reads(fetcher, timeout_seconds, date_from, date_to, state)
+    connect = fetcher.connect
+
+    def bounded_connect() -> bool:
+        if state["timed_out"]:
+            raise ImapFetchTimeout("IMAP read timed out")
+        if not connect():
+            return False
+        _bound_imap_reads(fetcher, timeout_seconds, date_from, date_to, state)
+        return True
+
+    fetcher.connect = bounded_connect
     return state
 
 
@@ -253,7 +278,7 @@ def run_scan(*, config: dict[str, Any], recognition_chain: Any) -> dict[str, int
     def bounded_connect(run_request: RunRequest) -> Any:
         nonlocal imap_state
         fetcher = connect(run_request)
-        imap_state = _bound_imap_reads(
+        imap_state = _bound_fetcher_reads(
             fetcher,
             imap_fetch_timeout_seconds,
             date_from,

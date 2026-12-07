@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import email
+import email.errors
 import email.header
 import email.message
 import os
@@ -243,9 +244,9 @@ def _structure_filename(node: MimeNode) -> str | None:
         keys = [key for key in params if key == base or key.startswith(base + "*")]
         if not keys:
             continue
-        if base in params:
-            return decode_header_text(params[base])
         try:
+            if base in params:
+                return decode_header_text(params[base])
             ordered = sorted(keys, key=lambda key: int(re.sub(r"\D", "", key) or 0))
             joined = "".join(params[key] for key in ordered)
             if any(key.endswith("*") for key in keys):
@@ -260,20 +261,22 @@ def _structure_filename(node: MimeNode) -> str | None:
 
 @dataclass(frozen=True)
 class PartView:
-    """取舍规则看到的部件：类型、Content-Disposition 原文（小写）、解码后的文件名。"""
+    """取舍规则看到的部件：类型与解码后的文件名。"""
     content_type: str
-    disposition: str
     filename: str | None
 
     @classmethod
     def from_structure(cls, node: MimeNode) -> "PartView":
-        return cls(node.content_type, node.disposition, _structure_filename(node))
+        return cls(node.content_type, _structure_filename(node))
 
     @classmethod
     def from_message_part(cls, part: email.message.Message) -> "PartView":
         raw_name = part.get_filename()
-        filename = decode_header_text(raw_name) if raw_name is not None else None
-        return cls(part.get_content_type(), str(part.get("Content-Disposition") or "").lower(), filename)
+        try:
+            filename = decode_header_text(raw_name) if raw_name is not None else None
+        except email.errors.HeaderParseError:
+            filename = ""
+        return cls(part.get_content_type(), filename)
 
     @property
     def extension(self) -> str:
@@ -281,7 +284,8 @@ class PartView:
 
 
 # 部件取舍规则表，按顺序第一条命中即定，拿不准的一律取。
-# 下游 extract_attachments 只读两类部件：非附件的 text/plain、text/html 正文，以及带文件名的部件；
+# 下游 extract_attachments 只读两类部件：text/plain、text/html 正文，以及带文件名的部件。
+# 它区分大小写地在 Content-Disposition 原文里找 attachment，而 BODYSTRUCTURE 的大小写由服务器改写，所以正文类型一律取；
 # 带文件名的部件里只有 VALID_EXTENSIONS 与 .zip 会落盘，.pdf/.ofd/.xml/.zip 的有无影响配对标记。
 INVOICE_EXTENSIONS = frozenset({
     ".pdf", ".ofd", ".xml", ".zip", ".rar", ".7z",
@@ -294,8 +298,7 @@ MEDIA_EXTENSIONS = frozenset({
 MEDIA_MAINTYPES = frozenset({"audio", "video"})
 
 PART_RULES: tuple[tuple[str, bool, object], ...] = (
-    ("body_text", True,
-     lambda view: view.content_type in {"text/plain", "text/html"} and "attachment" not in view.disposition),
+    ("body_text", True, lambda view: view.content_type in {"text/plain", "text/html"}),
     ("undecodable_filename", True, lambda view: view.filename == ""),
     ("unnamed_non_body", False, lambda view: view.filename is None),
     ("invoice_extension", True, lambda view: view.extension in INVOICE_EXTENSIONS),

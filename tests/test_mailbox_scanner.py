@@ -396,6 +396,17 @@ def _headers_for(dates):
 SENTINEL = ("BEFORE", "01-Jan-1990")
 WINDOW = ("SINCE", "30-Apr-2026", "BEFORE", "16-Jul-2026")
 INTERIOR = ("SINCE", "04-Jun-2026", "BEFORE", "11-Jun-2026")
+# UID 9 的 INTERNALDATE 在粗筛外扩范围之外：回退路径必须先按 INTERNALDATE 粗筛，不读它的 Date 头。
+FAR_INTERNALDATE = {b"2": "10-Jun-2026 10:00:00 +0800", b"9": "01-Jan-2020 10:00:00 +0800"}
+
+
+def _header_fetch_uids(mail):
+    return [
+        uid
+        for command, args in mail.uid_calls
+        if command == "FETCH" and args[1] == MailboxScanner.HEADER_QUERY
+        for uid in args[0].split(b",")
+    ]
 
 
 def test_server_search_replaces_per_message_internaldate_and_keeps_old_margin_semantics():
@@ -421,16 +432,17 @@ def test_server_search_that_ignores_criteria_falls_back_to_internaldate_prefilte
         def uid(self, command, *args):
             if command.upper() == "SEARCH":
                 self.uid_calls.append((command, args))
-                return "ok", [b"2"]
+                return "ok", [b"2 9"]
             return super().uid(command, *args)
 
-    mail = AllMail(b"2", _headers_for(dates), internal_dates={b"2": "10-Jun-2026 10:00:00 +0800"})
+    mail = AllMail(b"2 9", _headers_for(dates), internal_dates=FAR_INTERNALDATE)
     refs = MailboxScanner(mail, diagnostic_callback=events.append).scan(
         dt.date(2026, 6, 1), dt.date(2026, 6, 14), server_date_search=True
     )
 
     assert [ref.uid for ref in refs] == [b"2"]
     assert ("SEARCH", (None, "ALL")) in mail.uid_calls
+    assert _header_fetch_uids(mail) == [b"2"]
     assert {"event": "server_date_search_untrusted", "reason": "sentinel"} in events
 
 
@@ -478,11 +490,12 @@ def test_failed_date_search_falls_back_to_internaldate_prefilter_without_deferra
                 return "NO", [b"busy"]
             return super().uid(command, *args)
 
-    mail = FailingSearchMail(b"2", _headers_for(dates), internal_dates={b"2": "10-Jun-2026 10:00:00 +0800"})
+    mail = FailingSearchMail(b"2 9", _headers_for(dates), internal_dates=FAR_INTERNALDATE)
     refs = MailboxScanner(mail).scan(
         dt.date(2026, 6, 1), dt.date(2026, 6, 14), server_date_search=True, defer_interior_dates=True
     )
 
     assert [(ref.uid, ref.date_deferred) for ref in refs] == [(b"2", False)]
     assert ("SEARCH", (None, "ALL")) in mail.uid_calls
+    assert _header_fetch_uids(mail) == [b"2"]
     assert ("SEARCH", (None,) + INTERIOR) not in mail.uid_calls
