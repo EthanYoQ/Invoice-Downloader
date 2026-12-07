@@ -1,5 +1,7 @@
+import type { Context } from '@deepseek-ai/cordis'
 import type { Message, UserMessage } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionStore } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import type { SessionDataService } from '@deepseek-ai/dsh-session-data'
 
 export interface ModelVisibleEvent {
   inputText: string
@@ -19,8 +21,9 @@ export interface RunProjection {
   lastProgress?: string
 }
 
-export interface ScanSessionManagerContext {
+export interface ScanSessionManagerContext extends Pick<Context, 'effect'> {
   sessions: SessionStore
+  sessionData: SessionDataService
 }
 
 function createInvoiceUserMessage(inputText: string): UserMessage {
@@ -49,12 +52,21 @@ export class ScanSessionManager {
     this.context = context
   }
 
-  createSession(jobId: string): { sessionId: string; jobId: string } {
+  async createSession(jobId: string): Promise<{ sessionId: string; jobId: string }> {
     if (!this.context) throw new Error('DSH session service is unavailable')
-    const sessionId = `invoice-scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-    const session = this.context.sessions.create(sessionId as Parameters<SessionStore['create']>[0])
-    if (session.id !== sessionId) throw new Error('DSH session service returned a different session id')
-    this.sessions.set(sessionId, session)
+    const { sessions, sessionData } = this.context
+    const live = this.sessions
+    const sessionId = `invoice-scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` as SessionId
+    await this.context.effect(async function* () {
+      const data = await sessionData.create(sessionId)
+      yield () => data.close()
+      const session = sessions.prepare(data, { mode: 'create' })
+      await data.flush()
+      yield sessions.enter(session)
+      sessions.announce(session)
+      live.set(sessionId, session)
+      yield () => { live.delete(sessionId) }
+    }, 'invoice-downloader scan session')
     this.projections.set(jobId, {
       jobId,
       sessionId,
