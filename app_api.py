@@ -2675,18 +2675,18 @@ class InvoiceAppAPI:
                 fetcher = EmailFetcher(email, auth_code, imap_server=channel["imap_host"])
                 if not fetcher.connect():
                     if getattr(fetcher, "certificate_error", False):
-                        return {"success": False, "message": ImapCertificateError.user_message}
+                        return {"success": False, "code": "certificate", "message": ImapCertificateError.user_message}
                     if getattr(fetcher, "timeout_error", False):
-                        return {"success": False, "message": ImapTimeoutError.user_message}
-                    return {"success": False, "message": "邮箱 IMAP 登录验证失败"}
+                        return {"success": False, "code": "timeout", "message": ImapTimeoutError.user_message}
+                    return {"success": False, "code": "auth_failed", "message": "邮箱 IMAP 登录验证失败"}
             except Exception:
-                return {"success": False, "message": "邮箱连接异常，请检查授权码、IMAP 设置或网络"}
+                return {"success": False, "code": "error", "message": "邮箱连接异常，请检查授权码、IMAP 设置或网络"}
             finally:
                 if fetcher is not None:
                     fetcher.disconnect()
         
         if len(api_key) <= 5:
-            return {"success": False, "message": "连接失败 - API Key 格式不正确"}
+            return {"success": False, "code": "format", "message": "连接失败 - API Key 格式不正确"}
 
         runtime = None
         try:
@@ -2702,23 +2702,23 @@ class InvoiceAppAPI:
                 attempts=1,
                 timeout_seconds=15,
             )
-            return {"success": True, "message": "连接成功 - 智谱 GLM 服务已就绪"}
+            return {"success": True, "code": "ok", "message": "连接成功 - 智谱 GLM 服务已就绪"}
         except GlmRequestError as exc:
             if exc.http_status == 401:
-                return {"success": False, "message": "连接失败 - API Key 鉴权未通过或无效"}
+                return {"success": False, "code": "unauthorized", "message": "连接失败 - API Key 鉴权未通过或无效"}
             if exc.http_status == 402:
-                return {"success": False, "message": "连接失败 - GLM API 额度已耗尽，请充值或更换 API Key"}
+                return {"success": False, "code": "quota", "message": "连接失败 - GLM API 额度已耗尽，请充值或更换 API Key"}
             if exc.http_status == 429 or exc.business_code == 1302 or exc.reason == "rate_limited":
-                return {"success": False, "message": "连接失败 - 触发限流，请求并发过高"}
+                return {"success": False, "code": "rate_limited", "message": "连接失败 - 触发限流，请求并发过高"}
             if exc.reason == "timeout":
-                return {"success": False, "message": "API连接失败 - 请求超时，请检查您的网络连接"}
+                return {"success": False, "code": "timeout", "message": "API连接失败 - 请求超时，请检查您的网络连接"}
             if exc.reason == "connection_error":
-                return {"success": False, "message": "API连接失败 - 无法连接到智谱 API 服务器"}
+                return {"success": False, "code": "connection", "message": "API连接失败 - 无法连接到智谱 API 服务器"}
             if exc.http_status is not None:
-                return {"success": False, "message": f"连接异常 - 状态码: {exc.http_status}"}
-            return {"success": False, "message": "网络或API未知异常: GLM 请求失败"}
+                return {"success": False, "code": "http_error", "message": f"连接异常 - 状态码: {exc.http_status}"}
+            return {"success": False, "code": "unknown", "message": "网络或API未知异常: GLM 请求失败"}
         except Exception:
-            return {"success": False, "message": "网络或API未知异常: GLM 请求失败"}
+            return {"success": False, "code": "unknown", "message": "网络或API未知异常: GLM 请求失败"}
         finally:
             if runtime is not None:
                 close_runtime = getattr(runtime, "close", None)
@@ -2727,7 +2727,7 @@ class InvoiceAppAPI:
 
     def test_email_auth(self, email_address, auth_code):
         if not email_address or not auth_code:
-            return {"success": False, "message": "请先填写邮箱地址和授权码"}
+            return {"success": False, "code": "empty", "message": "请先填写邮箱地址和授权码"}
         from email_fetcher import EmailFetcher
         fetcher = None
         try:
@@ -2735,13 +2735,13 @@ class InvoiceAppAPI:
             fetcher = EmailFetcher(email_address, auth_code, imap_server=channel["imap_host"])
             if not fetcher.connect():
                 if getattr(fetcher, "certificate_error", False):
-                    return {"success": False, "message": ImapCertificateError.user_message}
+                    return {"success": False, "code": "certificate", "message": ImapCertificateError.user_message}
                 if getattr(fetcher, "timeout_error", False):
-                    return {"success": False, "message": ImapTimeoutError.user_message}
-                return {"success": False, "message": "邮箱授权验证失败，请检查授权码、IMAP 设置或网络"}
-            return {"success": True, "message": "邮箱授权验证成功"}
+                    return {"success": False, "code": "timeout", "message": ImapTimeoutError.user_message}
+                return {"success": False, "code": "auth_failed", "message": "邮箱授权验证失败，请检查授权码、IMAP 设置或网络"}
+            return {"success": True, "code": "ok", "message": "邮箱授权验证成功"}
         except Exception:
-            return {"success": False, "message": "邮箱授权验证失败，请检查授权码、IMAP 设置或网络"}
+            return {"success": False, "code": "error", "message": "邮箱授权验证失败，请检查授权码、IMAP 设置或网络"}
         finally:
             if fetcher is not None:
                 fetcher.disconnect()
