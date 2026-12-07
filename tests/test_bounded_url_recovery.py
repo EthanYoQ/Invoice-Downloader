@@ -146,7 +146,29 @@ def test_bounded_client_gives_nuonuo_a_longer_deadline_without_slowing_other_url
         candidate_info={},
     )
 
-    assert runner.timeouts == [60.0, 30.0, 12.0]
+    nuonuo, provider, generic = runner.timeouts
+    assert (nuonuo, provider) == (60.0, 30.0)
+    assert generic < provider
+
+
+def test_generic_deadline_outlasts_inner_page_budget_plus_worker_startup(tmp_path):
+    runner = RecordingRunner(result=TimedOutResult())
+    client = BoundedUrlRecoveryClient(staging_dir=tmp_path, process_runner=runner)
+
+    client.process_invoice_links(
+        "https://example.test/invoice",
+        "invoice",
+        "mail-1",
+        return_metadata=True,
+        candidate_info={},
+    )
+
+    inner_page_seconds = (
+        bounded_url_recovery.GENERIC_NAVIGATION_TIMEOUT_MS
+        + bounded_url_recovery.GENERIC_PAGE_READ_TIMEOUT_MS
+    ) / 1000.0
+    measured_worker_cold_start_seconds = 0.86 + 0.13
+    assert runner.timeouts[0] > inner_page_seconds + measured_worker_cold_start_seconds
 
 
 @pytest.mark.parametrize(

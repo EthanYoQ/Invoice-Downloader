@@ -11,6 +11,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+# 通用网页路径的内层预算：导航、读正文、渲染 PDF。外层期限由它们推导，
+# 再加子进程与 Chromium 冷启动，保证内层超时先触发、能返回具体原因。
+GENERIC_NAVIGATION_TIMEOUT_MS = 12000
+GENERIC_PAGE_READ_TIMEOUT_MS = 5000
+GENERIC_PAGE_RENDER_ALLOWANCE_SECONDS = 2.0
+WORKER_STARTUP_ALLOWANCE_SECONDS = 3.0
+DEFAULT_GENERIC_DEADLINE_SECONDS = (
+    (GENERIC_NAVIGATION_TIMEOUT_MS + GENERIC_PAGE_READ_TIMEOUT_MS) / 1000.0
+    + GENERIC_PAGE_RENDER_ALLOWANCE_SECONDS
+    + WORKER_STARTUP_ALLOWANCE_SECONDS
+)
+
+
 @dataclass(frozen=True)
 class WorkerRunResult:
     timed_out: bool
@@ -118,7 +131,7 @@ class BoundedUrlRecoveryClient:
         staging_dir="staging",
         process_runner=None,
         provider_timeout_seconds=30.0,
-        generic_timeout_seconds=12.0,
+        generic_timeout_seconds=DEFAULT_GENERIC_DEADLINE_SECONDS,
         timeout_ms=30000,
         provider_timeout_overrides=None,
     ):
