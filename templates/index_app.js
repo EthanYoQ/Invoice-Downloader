@@ -59,8 +59,7 @@ const APP_BRAND = {
 const APP_VISIBLE_COPY = {
     topSubtitle: "AI发票管家",
     footerVersion: "InvoiceFlowAI",
-    footerStamp: "P-H-Dx",
-    githubLabel: "产品官网",
+    githubLabel: "项目主页",
     githubUrl: "https://github.com/EthanYoQ/Invoice-Downloader",
 };
 
@@ -95,48 +94,30 @@ const UI_COPY = {
         maximize: "最大化窗口",
         maximizing: "正在最大化...",
         maximizeFailed: "最大化窗口失败，请稍后重试。",
-        windowSubtitle: "桌面工作区",
     },
     navigation: [
-        { key: "settings", label: "启动配置", description: "邮箱、API 与日期", icon: "tune", path: "/" },
-        { key: "processing", label: "处理中心", description: "进度与日志", icon: "data_thresholding", path: "/processing" },
-        { key: "analysis", label: "结果分析", description: "总览与导出", icon: "assessment", path: "/analysis" },
+        { key: "settings", label: "启动配置", icon: "tune", path: "/" },
+        { key: "processing", label: "处理中心", icon: "sync", path: "/processing" },
+        { key: "analysis", label: "结果分析", icon: "fact_check", path: "/analysis" },
     ],
     pages: {
         settings: {
-            eyebrow: "Step 1",
             title: "启动配置",
-            footerText: "当前页: 启动配置",
-            bootstrapTitle: "启动配置",
-            bootstrapDescription: "正在初始化本地设置。",
-            bootstrapMessage: "正在连接桌面接口并加载本地设置，请稍候。",
-            errorDescription: "本地设置初始化失败。",
-            controlledNotice: "受控复跑已锁定输出目录与日期窗口。",
+            description: "填好邮箱和保存位置，选择日期范围后开始提取发票。",
+            bootstrapMessage: "正在读取本机保存的配置，请稍候。",
+            bootstrapFailed: "读取配置失败，请重启程序后再试。",
+            controlledNotice: "本次为指定复跑，保存位置和日期范围已固定，不能修改。",
+            startBlocked: "填写完整后才能开始提取。",
         },
         processing: {
-            eyebrow: "Step 2",
             title: "处理中心",
-            footerText: "当前页: 处理中心",
-            closeHint: "关闭程序会直接结束当前窗口与任务进程，请仅在确认后执行。",
-            statusWaiting: "等待任务状态",
-            currentOperation: "当前操作",
-            progressLabel: "完成度",
-            liveRefresh: "进度与日志保持实时刷新。",
-            stopPending: "已收到安全停止指令。",
-            stopDetail: "系统将在当前文件处理完成后安全停止。",
-            processingDetail: "邮件抓取、票据恢复与结构化识别按既有后端流程执行。",
-            stopNotice: "已收到安全停止指令，当前邮件或当前文件处理完成后将结束任务。",
+            closeHint: "处理过程中关闭程序会直接结束任务。需要中途停下时，请先点“停止运行”。",
+            currentStep: "当前步骤",
+            stopNotice: "已收到停止指令，当前邮件或当前文件处理完成后将结束任务。",
+            emptyLog: "还没有处理记录。开始提取后，每一步都会显示在这里。",
         },
         analysis: {
-            eyebrow: "Step 3",
             title: "结果分析",
-            footerText: "当前页: 结果分析",
-            statusSummary: "运行结果",
-            resultTitle: "本次处理完成",
-            reviewTitle: "待人工复核",
-            reviewEmpty: "当前没有待人工复核记录。",
-            reviewReady: "请优先前往待人工复核文件夹处理这些记录。",
-            reviewIdle: "结果明细仍可导出查看，输出目录会保留本轮成功归档结果。",
         },
     },
 };
@@ -406,145 +387,134 @@ function splitEmailAddress(email) {
 }
 
 function resolveGroupTone(groupKey) {
-    if (groupKey === "manual_review") return "group-chip--warning";
-    if (groupKey === "retained_record") return "group-chip--info";
-    if (groupKey === "processing_error") return "group-chip--error";
+    if (groupKey === "manual_review") return "tag--warning";
+    if (groupKey === "retained_record") return "tag--info";
+    if (groupKey === "processing_error") return "tag--error";
     return "";
 }
 
 function resolveLogToneClass(log) {
     const sample = `${String(log && log.color || "")} ${String(log && log.type || "")}`.toLowerCase();
-    if (sample.includes("error") || sample.includes("red")) return "terminal-kind terminal-kind--error";
-    if (sample.includes("warning") || sample.includes("warn") || sample.includes("amber") || sample.includes("orange")) return "terminal-kind terminal-kind--warning";
-    if (sample.includes("success") || sample.includes("green") || sample.includes("emerald")) return "terminal-kind terminal-kind--success";
-    if (sample.includes("info") || sample.includes("blue") || sample.includes("cyan")) return "terminal-kind terminal-kind--info";
-    return "terminal-kind";
+    if (sample.includes("error") || sample.includes("red")) return "log-kind log-kind--error";
+    if (sample.includes("warning") || sample.includes("warn") || sample.includes("amber") || sample.includes("orange")) return "log-kind log-kind--warning";
+    if (sample.includes("success") || sample.includes("green") || sample.includes("emerald")) return "log-kind log-kind--success";
+    if (sample.includes("info") || sample.includes("blue") || sample.includes("cyan")) return "log-kind log-kind--info";
+    return "log-kind";
 }
 
-function NoticeBox({ tone = "info", className = "", children }) {
-    return <div className={joinClasses("notice", `notice--${tone}`, className)}>{children}</div>;
+function formatLogTime(value) {
+    return safeText(value, "").replace(/^\[|\]$/g, "") || "--";
 }
 
-function InlineStatus({ tone = "info", children }) {
-    const icon = tone === "success" ? "task_alt" : tone === "error" ? "error" : tone === "warning" ? "warning" : "info";
-    return (
-        <div className={joinClasses("inline-status", `inline-status--${tone}`)}>
-            <span className="material-symbols-outlined inline-status__icon">{icon}</span>
-            <span className="inline-status__text">{children}</span>
-        </div>
-    );
+function formatLogKind(value) {
+    return safeText(value, "LOG").replace(/[:：]\s*$/, "");
 }
 
-function StatusPill({ tone = "neutral", icon, children }) {
-    return (
-        <span className={joinClasses("status-pill", tone !== "neutral" && `status-pill--${tone}`)}>
-            {icon && <span className="material-symbols-outlined" style={{ fontSize: 16 }}>{icon}</span>}
-            <span>{children}</span>
-        </span>
-    );
+function clampPercent(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return 0;
+    return Math.min(100, Math.max(0, Math.round(number)));
 }
 
-function SectionHeader({ icon, title, indicator }) {
-    return (
-        <div className="section-header">
-            <div className="section-title">
-                <span className="section-title__icon material-symbols-outlined">{icon}</span>
-                <span>{title}</span>
-            </div>
-            {indicator ? <div className="u-text-muted" style={{ fontSize: 12 }}>{indicator}</div> : null}
-        </div>
-    );
+// 切换页面会重新挂载处理中心，前端计时起点放在模块级才能跨页面保留。
+const runClock = { startedAt: 0, frozenSeconds: null };
+
+function resetRunClock() {
+    runClock.startedAt = 0;
+    runClock.frozenSeconds = null;
 }
 
-function PageHeader({ eyebrow, title, description, badge }) {
-    return (
-        <div className="page-header-shell">
-            <div>
-                {eyebrow ? <p className="page-eyebrow">{eyebrow}</p> : null}
-                <h1 className="page-title">{title}</h1>
-                {description ? <p className="page-description">{description}</p> : null}
-            </div>
-            {badge ? <div className="page-header-badge">{badge}</div> : null}
-        </div>
-    );
-}
-
-function PageFooter({ left, right }) {
-    return (
-        <footer className="footer-bar">
-            <div className="footer-slot">{left}</div>
-            <div className="footer-slot footer-slot--right">{right}</div>
-        </footer>
-    );
-}
-
-function DarkSelect({ value, options, onChange, disabled = false, ariaLabel }) {
-    const [open, setOpen] = useState(false);
-    const rootRef = useRef(null);
-    const activeOption = options.find((option) => option.value === value) || options[0] || { value: "", label: "" };
-
-    useEffect(() => {
-        if (!open) return undefined;
-
-        function handlePointerDown(event) {
-            if (rootRef.current && !rootRef.current.contains(event.target)) {
-                setOpen(false);
-            }
-        }
-
-        function handleKeyDown(event) {
-            if (event.key === "Escape") {
-                setOpen(false);
-            }
-        }
-
-        window.addEventListener("mousedown", handlePointerDown);
-        window.addEventListener("keydown", handleKeyDown);
-        return () => {
-            window.removeEventListener("mousedown", handlePointerDown);
-            window.removeEventListener("keydown", handleKeyDown);
-        };
-    }, [open]);
-
-    function handleSelect(nextValue) {
-        onChange(nextValue);
-        setOpen(false);
+function resolveElapsedSeconds(progress) {
+    const reported = progress ? progress.elapsed_seconds : undefined;
+    if (reported !== undefined && reported !== null && reported !== "" && Number.isFinite(Number(reported))) {
+        return Math.max(0, Number(reported));
     }
+    if (progress && progress.is_running) {
+        if (!runClock.startedAt) runClock.startedAt = Date.now();
+        runClock.frozenSeconds = null;
+        return (Date.now() - runClock.startedAt) / 1000;
+    }
+    if (runClock.startedAt && runClock.frozenSeconds === null) {
+        runClock.frozenSeconds = (Date.now() - runClock.startedAt) / 1000;
+    }
+    return runClock.frozenSeconds;
+}
 
+function formatElapsed(seconds) {
+    if (seconds === null || seconds === undefined || !Number.isFinite(Number(seconds))) return "--";
+    const total = Math.floor(Number(seconds));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hours > 0) return `${hours} 小时 ${minutes} 分`;
+    if (minutes > 0) return `${minutes} 分 ${secs} 秒`;
+    return `${secs} 秒`;
+}
+
+function Icon({ name, className = "" }) {
+    return <span className={joinClasses("material-symbols-outlined", className)} aria-hidden="true">{name}</span>;
+}
+
+const NOTICE_ICONS = { info: "info", warning: "warning", error: "error", success: "check_circle" };
+
+function NoticeBox({ tone = "info", onClose, children }) {
     return (
-        <div ref={rootRef} className={joinClasses("field-shell", "field-shell--dropdown", disabled && "field-shell--readonly", open && "field-shell--dropdown-open")}>
-            <button
-                type="button"
-                className="field-dropdown-trigger"
-                aria-haspopup="listbox"
-                aria-expanded={open}
-                aria-label={ariaLabel}
-                onClick={() => !disabled && setOpen((current) => !current)}
-                disabled={disabled}
-            >
-                <span className="field-dropdown-trigger__label">{activeOption.label}</span>
-                <span className="material-symbols-outlined field-dropdown-trigger__icon">{open ? "expand_less" : "expand_more"}</span>
-            </button>
-            {open ? (
-                <div className="field-dropdown-menu" role="listbox" aria-label={ariaLabel}>
-                    {options.map((option) => (
-                        <button
-                            key={option.value}
-                            type="button"
-                            className={joinClasses("field-dropdown-option", option.value === activeOption.value && "is-active")}
-                            onClick={() => handleSelect(option.value)}
-                        >
-                            <span>{option.label}</span>
-                            {option.value === activeOption.value ? <span className="material-symbols-outlined">check</span> : null}
-                        </button>
-                    ))}
-                </div>
+        <div className={joinClasses("notice", `notice--${tone}`)} role={tone === "error" ? "alert" : "status"}>
+            <Icon name={NOTICE_ICONS[tone] || "info"} />
+            <div className="notice__text">{children}</div>
+            {onClose ? (
+                <button type="button" className="notice__close" onClick={onClose} aria-label="关闭提示" title="关闭提示">
+                    <Icon name="close" />
+                </button>
             ) : null}
         </div>
     );
 }
 
-function DateField({ label, value, onChange, disabled = false }) {
+function InlineStatus({ tone = "info", children }) {
+    const icon = tone === "success" ? "check_circle" : tone === "error" ? "error" : "info";
+    return (
+        <div className={joinClasses("inline-status", `inline-status--${tone}`)} role="status">
+            <Icon name={icon} />
+            <span>{children}</span>
+        </div>
+    );
+}
+
+function Card({ title, aside, className = "", children }) {
+    return (
+        <section className={joinClasses("card", className)}>
+            <div className="card__head">
+                <span>{title}</span>
+                {aside ? <small>{aside}</small> : null}
+            </div>
+            <div className="card__body">{children}</div>
+        </section>
+    );
+}
+
+function LockedMark() {
+    return (
+        <>
+            <Icon name="lock" />
+            <span>已固定</span>
+        </>
+    );
+}
+
+function SecretInput({ label, value, placeholder, visible, onToggle, onChange }) {
+    const toggleLabel = `${visible ? "隐藏" : "显示"}${label}`;
+    return (
+        <div className="input">
+            <input type={visible ? "text" : "password"} className="mono" aria-label={label} placeholder={placeholder} value={value} onChange={(event) => onChange(event.target.value)} />
+            <button type="button" className="input__button" onClick={onToggle} aria-label={toggleLabel} title={toggleLabel}>
+                <Icon name={visible ? "visibility" : "visibility_off"} />
+            </button>
+        </div>
+    );
+}
+
+function DateField({ label, value, onChange, disabled = false, invalid = false }) {
     const inputRef = useRef(null);
 
     function openPicker() {
@@ -562,31 +532,28 @@ function DateField({ label, value, onChange, disabled = false }) {
     }
 
     return (
-        <div className="field-block" style={{ flex: 1 }}>
-            <label className="field-label">{label}</label>
-            <div className={joinClasses("field-shell", "field-shell--date", disabled && "field-shell--readonly")}>
-                <input
-                    ref={inputRef}
-                    type="date"
-                    className="field-input field-input--date"
-                    value={value}
-                    onChange={(event) => onChange(event.target.value)}
-                    onClick={openPicker}
-                    disabled={disabled}
-                />
-                <button type="button" className="field-shell-button" onClick={openPicker} disabled={disabled} aria-label={`${label}日历`}>
-                    <span className="material-symbols-outlined">calendar_month</span>
-                </button>
-            </div>
+        <div className={joinClasses("input", "input--date", disabled && "is-readonly", invalid && "is-invalid")}>
+            <input
+                ref={inputRef}
+                type="date"
+                aria-label={label}
+                value={value}
+                onChange={(event) => onChange(event.target.value)}
+                onClick={openPicker}
+                disabled={disabled}
+            />
+            <button type="button" className="input__button" onClick={openPicker} disabled={disabled} aria-label={`选择${label}`} title={`选择${label}`}>
+                <Icon name="calendar_month" />
+            </button>
         </div>
     );
 }
 
-function AppWindowChrome({ active }) {
+function AppWindowChrome({ onError }) {
     const [closing, setClosing] = useState(false);
     const [minimizing, setMinimizing] = useState(false);
     const [maximizing, setMaximizing] = useState(false);
-    const activeItem = UI_COPY.navigation.find((item) => item.key === active);
+    const busy = minimizing || maximizing || closing;
 
     async function handleMinimize() {
         if (minimizing) return;
@@ -597,7 +564,7 @@ function AppWindowChrome({ active }) {
                 throw new Error((result && result.message) || UI_COPY.shell.minimizeFailed);
             }
         } catch (error) {
-            window.alert(error.message || UI_COPY.shell.minimizeFailed);
+            onError(error.message || UI_COPY.shell.minimizeFailed);
         } finally {
             setMinimizing(false);
         }
@@ -612,7 +579,7 @@ function AppWindowChrome({ active }) {
                 throw new Error((result && result.message) || UI_COPY.shell.maximizeFailed);
             }
         } catch (error) {
-            window.alert(error.message || UI_COPY.shell.maximizeFailed);
+            onError(error.message || UI_COPY.shell.maximizeFailed);
         } finally {
             setMaximizing(false);
         }
@@ -628,88 +595,129 @@ function AppWindowChrome({ active }) {
             }
         } catch (error) {
             setClosing(false);
-            window.alert(error.message || UI_COPY.shell.closeFailed);
+            onError(error.message || UI_COPY.shell.closeFailed);
         }
     }
 
     return (
-        <div className="window-chrome">
+        <header className="titlebar">
             <div className="window-drag-region">
-                <div className="window-title-stack">
-                    <span className="window-title">{APP_BRAND.name}</span>
-                    <span className="window-subtitle">{(activeItem && activeItem.label) || UI_COPY.shell.windowSubtitle}</span>
-                </div>
+                <Icon name="receipt_long" />
+                <span>{APP_BRAND.name}</span>
+                <span className="titlebar__sub">{APP_BRAND.subtitle}</span>
             </div>
             <div className="window-controls">
                 <button
                     type="button"
                     className="window-traffic-button window-traffic-button--minimize"
                     onClick={handleMinimize}
-                    disabled={minimizing || maximizing || closing}
+                    disabled={busy}
                     aria-label={minimizing ? UI_COPY.shell.minimizing : UI_COPY.shell.minimize}
                     title={minimizing ? UI_COPY.shell.minimizing : UI_COPY.shell.minimize}
                 >
-                    <span className="window-traffic-button__glyph"></span>
+                    <Icon name="remove" />
                 </button>
                 <button
                     type="button"
                     className="window-traffic-button window-traffic-button--maximize"
                     onClick={handleMaximize}
-                    disabled={minimizing || maximizing || closing}
+                    disabled={busy}
                     aria-label={maximizing ? UI_COPY.shell.maximizing : UI_COPY.shell.maximize}
                     title={maximizing ? UI_COPY.shell.maximizing : UI_COPY.shell.maximize}
                 >
-                    <span className="window-traffic-button__glyph"></span>
+                    <Icon name="crop_square" />
                 </button>
                 <button
                     type="button"
                     className="window-traffic-button window-traffic-button--close"
                     onClick={handleClose}
-                    disabled={minimizing || maximizing || closing}
+                    disabled={busy}
                     aria-label={closing ? UI_COPY.shell.closing : UI_COPY.shell.close}
                     title={closing ? UI_COPY.shell.closing : UI_COPY.shell.close}
                 >
-                    <span className="window-traffic-button__glyph"></span>
+                    <Icon name="close" />
                 </button>
+            </div>
+        </header>
+    );
+}
+
+function Sidebar({ active, onOpenDisclaimer }) {
+    const navigate = useNavigate();
+
+    return (
+        <aside className="sidebar">
+            <nav className="nav">
+                {UI_COPY.navigation.map((item) => (
+                    <button
+                        key={item.key}
+                        type="button"
+                        className={joinClasses("nav__item", active === item.key && "is-active")}
+                        aria-current={active === item.key ? "page" : undefined}
+                        onClick={() => navigate(item.path)}
+                    >
+                        <Icon name={item.icon} />
+                        <span>{item.label}</span>
+                    </button>
+                ))}
+            </nav>
+            <div className="sidebar__foot">
+                <button type="button" className="sidebar__link" onClick={() => navigate("/")}>
+                    <Icon name="home" />
+                    <span>回到首页</span>
+                </button>
+                <button type="button" className="sidebar__link" onClick={onOpenDisclaimer}>
+                    <Icon name="gavel" />
+                    <span>免责声明</span>
+                </button>
+                <button type="button" className="sidebar__link" onClick={() => openExternalUrl(APP_VISIBLE_COPY.githubUrl)}>
+                    <Icon name="open_in_new" />
+                    <span>{APP_VISIBLE_COPY.githubLabel}</span>
+                </button>
+                <p className="sidebar__version">{APP_VISIBLE_COPY.footerVersion}</p>
+            </div>
+        </aside>
+    );
+}
+
+function AppShell({ active, onOpenDisclaimer, title, description, commandLeft, commandRight, children }) {
+    const [shellError, setShellError] = useState("");
+
+    return (
+        <div className="app-window">
+            <AppWindowChrome onError={setShellError} />
+            <div className="app-body">
+                <Sidebar active={active} onOpenDisclaimer={onOpenDisclaimer} />
+                <main className="app-main">
+                    <div className="page-head">
+                        <div>
+                            <h1>{title}</h1>
+                            {description ? <p>{description}</p> : null}
+                        </div>
+                    </div>
+                    <div className="page-content">
+                        {shellError ? <NoticeBox tone="error" onClose={() => setShellError("")}>{shellError}</NoticeBox> : null}
+                        {children}
+                    </div>
+                    {commandLeft || commandRight ? (
+                        <footer className="command-bar">
+                            <div className="command-bar__group">{commandLeft}</div>
+                            <div className="command-bar__group command-bar__group--end">{commandRight}</div>
+                        </footer>
+                    ) : null}
+                </main>
             </div>
         </div>
     );
 }
 
-function AppShell({ active, onOpenDisclaimer, children, footerLeft, footerRight, contentClassName = "", contentScrollable = true }) {
+function BootstrapStatePage({ onOpenDisclaimer, tone, message }) {
     return (
-        <div className="app-shell">
-            <Sidebar active={active} onOpenDisclaimer={onOpenDisclaimer} />
-            <main className="app-main">
-                <AppWindowChrome active={active} />
-                <div className={joinClasses("page-scroll", !contentScrollable && "page-scroll--locked", contentClassName)}>{children}</div>
-                <PageFooter left={footerLeft} right={footerRight} />
-            </main>
-        </div>
-    );
-}
-
-function BootstrapStatePage({ active, onOpenDisclaimer, eyebrow, title, description, tone, message, footerText }) {
-    return (
-        <AppShell active={active} onOpenDisclaimer={onOpenDisclaimer} footerRight={<p className="footer-meta">{footerText}</p>}>
-            <div className="page-wrap page-wrap--narrow">
-                <PageHeader eyebrow={eyebrow} title={title} description={description} />
+        <AppShell active="settings" onOpenDisclaimer={onOpenDisclaimer} title={UI_COPY.pages.settings.title}>
+            <div className="state-page">
                 <NoticeBox tone={tone}>{message}</NoticeBox>
             </div>
         </AppShell>
-    );
-}
-
-function SummaryField({ span = 6, label, value, helper, icon, tone = "", mono = false, truncate = false }) {
-    return (
-        <div className={joinClasses("summary-item", tone)} style={{ gridColumn: `span ${span} / span ${span}` }}>
-            <div className="summary-item__icon"><span className="material-symbols-outlined">{icon}</span></div>
-            <div className="summary-item__copy">
-                <p className="summary-item__label">{label}</p>
-                <p className={joinClasses("summary-item__value", mono && "u-mono", truncate && "u-truncate")}>{value}</p>
-                {helper ? <p className="summary-item__helper">{helper}</p> : null}
-            </div>
-        </div>
     );
 }
 
@@ -727,93 +735,32 @@ function DisclaimerDialog({ open, onClose }) {
 
     return (
         <div className="modal-overlay" onClick={onClose}>
-            <div className="modal-card" onClick={(event) => event.stopPropagation()}>
-                <div className="modal-head">
-                    <div>
-                        <p className="page-eyebrow" style={{ marginBottom: 10 }}>免责声明</p>
-                        <h2 className="page-title" style={{ fontSize: 28 }}>使用前请确认以下事项</h2>
-                    </div>
-                    <button type="button" className="btn btn--ghost btn--sm" onClick={onClose}>
-                        <span className="material-symbols-outlined">close</span>
+            <div className="modal" role="dialog" aria-modal="true" aria-labelledby="disclaimer-title" onClick={(event) => event.stopPropagation()}>
+                <div className="modal__head">
+                    <h2 id="disclaimer-title">免责声明</h2>
+                    <button type="button" className="input__button" onClick={onClose} aria-label="关闭" title="关闭">
+                        <Icon name="close" />
                     </button>
                 </div>
-                <div className="modal-body">
-                    <section className="modal-section">
-                        <p className="modal-label">软件说明</p>
-                        <ul className="modal-list">
+                <div className="modal__body">
+                    <section>
+                        <p className="modal__label">软件说明</p>
+                        <ul className="modal__list">
                             {DISCLAIMER_SOFTWARE_ITEMS.map((item) => <li key={item}>{item}</li>)}
                         </ul>
                     </section>
-                    <section className="modal-section">
-                        <p className="modal-label">风险提示</p>
-                        <ul className="modal-list">
+                    <section>
+                        <p className="modal__label">风险提示</p>
+                        <ul className="modal__list">
                             {DISCLAIMER_ITEMS.map((item) => <li key={item}>{item}</li>)}
                         </ul>
                     </section>
                 </div>
-                <div className="modal-footer">
+                <div className="modal__foot">
                     <button type="button" className="btn btn--primary" onClick={onClose}>我已知晓</button>
                 </div>
             </div>
         </div>
-    );
-}
-
-function Sidebar({ active, onOpenDisclaimer }) {
-    const navigate = useNavigate();
-    const githubUrl = APP_VISIBLE_COPY.githubUrl;
-
-    return (
-        <aside className="app-sidebar">
-            <div className="sidebar-top">
-                <div className="sidebar-logo">IF</div>
-                <div>
-                    <p className="sidebar-title">{APP_BRAND.name}</p>
-                    <p className="sidebar-subtitle">{APP_VISIBLE_COPY.topSubtitle}</p>
-                </div>
-            </div>
-
-            <nav className="sidebar-nav">
-                {UI_COPY.navigation.map((item) => (
-                    <button
-                        key={item.key}
-                        type="button"
-                        className={joinClasses("sidebar-nav__item", active === item.key && "is-active")}
-                        onClick={() => navigate(item.path)}
-                    >
-                        <span className="sidebar-nav__item-icon material-symbols-outlined">{item.icon}</span>
-                        <span className="sidebar-nav__item-copy">
-                            <strong>{item.label}</strong>
-                            <span>{item.description}</span>
-                        </span>
-                    </button>
-                ))}
-            </nav>
-
-            <div className="sidebar-footer">
-                <button type="button" className="sidebar-foot-button" onClick={() => navigate("/")}>
-                    <span className="material-symbols-outlined">restart_alt</span>
-                    <span className="sidebar-foot-button__label">回到首页</span>
-                </button>
-                <button type="button" className="sidebar-foot-button" onClick={onOpenDisclaimer}>
-                    <span className="material-symbols-outlined">balance</span>
-                    <span className="sidebar-foot-button__label">免责声明</span>
-                </button>
-                <div className="sidebar-link-row">
-                    <button type="button" className="sidebar-foot-chip sidebar-foot-chip--single" onClick={() => openExternalUrl(githubUrl)}>
-                        <span className="material-symbols-outlined">code</span>
-                        <span>{APP_VISIBLE_COPY.githubLabel}</span>
-                    </button>
-                </div>
-                <div className="sidebar-brand">
-                    <span className="sidebar-brand__dot"></span>
-                    <div>
-                        <p className="sidebar-brand__name">{APP_VISIBLE_COPY.footerVersion}</p>
-                        <p className="sidebar-brand__sub">{APP_VISIBLE_COPY.footerStamp}</p>
-                    </div>
-                </div>
-            </div>
-        </aside>
     );
 }
 
@@ -975,6 +922,7 @@ function SettingsPage({ onOpenDisclaimer }) {
                 setPageError(result && result.message ? result.message : "任务启动失败。");
                 return;
             }
+            resetRunClock();
             navigate("/processing");
         } catch (error) {
             setPageError(error.message || "任务启动失败。");
@@ -982,155 +930,159 @@ function SettingsPage({ onOpenDisclaimer }) {
             setStarting(false);
         }
     }
+
     if (bootstrapState === "bootstrapping") {
-        return <BootstrapStatePage active="settings" onOpenDisclaimer={onOpenDisclaimer} eyebrow={UI_COPY.pages.settings.eyebrow} title={UI_COPY.pages.settings.bootstrapTitle} description={UI_COPY.pages.settings.bootstrapDescription} tone="info" message={UI_COPY.pages.settings.bootstrapMessage} footerText={UI_COPY.pages.settings.footerText} />;
+        return <BootstrapStatePage onOpenDisclaimer={onOpenDisclaimer} tone="info" message={UI_COPY.pages.settings.bootstrapMessage} />;
     }
     if (bootstrapState === "bootstrap_failed") {
-        return <BootstrapStatePage active="settings" onOpenDisclaimer={onOpenDisclaimer} eyebrow={UI_COPY.pages.settings.eyebrow} title={UI_COPY.pages.settings.bootstrapTitle} description={UI_COPY.pages.settings.errorDescription} tone="error" message={bootstrapError || "初始化设置失败，请重启应用。"} footerText={UI_COPY.pages.settings.footerText} />;
+        return <BootstrapStatePage onOpenDisclaimer={onOpenDisclaimer} tone="error" message={bootstrapError || UI_COPY.pages.settings.bootstrapFailed} />;
     }
+
+    const company = String(settings.company || "").trim();
+    const emailTesting = emailStatus.status === "testing";
+    const apiTesting = apiStatus.status === "testing";
+    const savePathHelp = controlledRun
+        ? "本次复跑的保存位置已固定。"
+        : settings.save_path
+            ? "发票原件按类型分文件夹保存在这里，需要你确认的票据放在“待人工复核”文件夹。"
+            : "请选择保存发票的文件夹。";
 
     return (
         <AppShell
             active="settings"
             onOpenDisclaimer={onOpenDisclaimer}
-            footerLeft={
-                <label className="toggle-row">
+            title={UI_COPY.pages.settings.title}
+            description={UI_COPY.pages.settings.description}
+            commandLeft={
+                <label className="check-row">
                     <input type="checkbox" checked={settings.remember_settings !== false} onChange={(event) => updateSetting("remember_settings", event.target.checked)} />
                     <span>自动记住当前配置</span>
                 </label>
             }
-            footerRight={
-                <button type="button" className="btn btn--primary" onClick={handleStart} disabled={!canStart || starting}>
-                    <span className="material-symbols-outlined">{starting ? "sync" : "play_arrow"}</span>
-                    <span>{starting ? "启动中..." : "开始提取"}</span>
-                </button>
+            commandRight={
+                <>
+                    {!canStart && !starting ? <span className="command-bar__hint">{UI_COPY.pages.settings.startBlocked}</span> : null}
+                    <button type="button" className="btn btn--primary" data-action="start" onClick={handleStart} disabled={!canStart || starting}>
+                        <Icon name={starting ? "hourglass_top" : "play_arrow"} />
+                        <span>{starting ? "启动中..." : "开始提取"}</span>
+                    </button>
+                </>
             }
         >
-            <div className="page-wrap page-wrap--settings">
-                <PageHeader eyebrow={UI_COPY.pages.settings.eyebrow} title={UI_COPY.pages.settings.title} badge={controlledRun ? <StatusPill tone="info" icon="lock_clock">受控前端复跑</StatusPill> : null} />
-                {pageError ? <NoticeBox tone="error">{pageError}</NoticeBox> : null}
-                {controlledRun ? <p className="page-inline-note">{UI_COPY.pages.settings.controlledNotice}</p> : null}
+            {pageError ? <NoticeBox tone="error" onClose={() => setPageError("")}>{pageError}</NoticeBox> : null}
+            {controlledRun ? <NoticeBox tone="info">{UI_COPY.pages.settings.controlledNotice}</NoticeBox> : null}
 
-                <div className="settings-grid settings-grid--fit">
-                    <div className="settings-column">
-                        <section className="surface-card">
-                            <SectionHeader icon="mail" title="邮箱源配置" indicator={<StatusPill tone="warning" icon="mail">待确认</StatusPill>} />
-                            <div className="card-stack card-stack--compact">
-                                <div className="field-block">
-                                    <label className="field-label">邮箱地址</label>
-                                    <div className="field-row">
-                                        <div className="field-shell" style={{ flex: 1 }}>
-                                            <span className="field-icon material-symbols-outlined">alternate_email</span>
-                                            <input type="text" className="field-input" placeholder="邮箱用户名" value={emailParts.username} onChange={(event) => {
-                                                const username = event.target.value.replace(/@/g, "");
-                                                updateSetting("email", username ? `${username}@${emailParts.domain}` : "");
-                                            }} />
-                                        </div>
-                                        <span className="u-text-muted">@</span>
-                                        <div style={{ width: 136 }}>
-                                            <DarkSelect
-                                                value={emailParts.domain}
-                                                options={EMAIL_DOMAIN_OPTIONS}
-                                                ariaLabel="邮箱域名"
-                                                onChange={(domain) => updateSetting("email", emailParts.username ? `${emailParts.username}@${domain}` : "")}
-                                            />
-                                        </div>
-                                    </div>
-                                    <p className="field-help">当前支持 QQ 邮箱与 163 邮箱，域名会决定 IMAP 通道。</p>
+            <div className="settings-cols">
+                <div className="settings-col">
+                    <Card title="邮箱">
+                        <div className="field">
+                            <label className="field__label" htmlFor="email-username">邮箱地址</label>
+                            <div className="row">
+                                <div className="input">
+                                    <input id="email-username" type="text" placeholder="邮箱用户名" value={emailParts.username} onChange={(event) => {
+                                        const username = event.target.value.replace(/@/g, "");
+                                        updateSetting("email", username ? `${username}@${emailParts.domain}` : "");
+                                    }} />
                                 </div>
-
-                                <div className="field-block">
-                                    <label className="field-label">授权码</label>
-                                    <div className="field-shell">
-                                        <span className="field-icon material-symbols-outlined">key</span>
-                                        <input type={showAuthCode ? "text" : "password"} className="field-input u-mono" placeholder="请输入邮箱授权码" value={settings.auth_code} onChange={(event) => updateSetting("auth_code", event.target.value)} />
-                                        <button type="button" className="field-mask-toggle" onClick={() => setShowAuthCode((current) => !current)}>
-                                            <span className="material-symbols-outlined">{showAuthCode ? "visibility" : "visibility_off"}</span>
-                                        </button>
-                                    </div>
-                                    <div className="footer-cluster">
-                                        <button type="button" className="btn btn--secondary btn--sm" onClick={handleTestEmailAuth} disabled={emailStatus.status === "testing"}>
-                                            <span className="material-symbols-outlined">{emailStatus.status === "testing" ? "sync" : "verified"}</span>
-                                            <span>{emailStatus.status === "testing" ? "测试中..." : "测试邮箱授权码"}</span>
-                                        </button>
-                                    </div>
-                                    {emailStatus.status !== "idle" ? <InlineStatus tone={toneFromAsyncStatus(emailStatus.status)}>{emailStatus.message}</InlineStatus> : null}
-                                </div>
+                                <span>@</span>
+                                <select
+                                    className="select"
+                                    aria-label="邮箱域名"
+                                    value={emailParts.domain}
+                                    onChange={(event) => updateSetting("email", emailParts.username ? `${emailParts.username}@${event.target.value}` : "")}
+                                >
+                                    {EMAIL_DOMAIN_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                                </select>
                             </div>
-                        </section>
+                            <p className="help">支持 QQ 邮箱和 163 邮箱。</p>
+                        </div>
 
-                        <section className="surface-card">
-                            <SectionHeader icon="folder_open" title="输出目录设置" indicator={controlledRun ? <StatusPill tone="info" icon="lock">已锁定</StatusPill> : "保存原件与结果"} />
-                            <div className="card-stack card-stack--compact">
-                                <div className={joinClasses("field-shell", "field-shell--readonly", !settings.save_path && "field-shell--error")}>
-                                    <span className="field-icon material-symbols-outlined">folder</span>
-                                    <input type="text" readOnly className="field-input u-mono" value={settings.save_path} placeholder="请选择本地输出目录" title={settings.save_path} />
-                                </div>
-                                <div className="footer-cluster">
-                                    <button type="button" className="btn btn--secondary btn--sm" onClick={handleChooseDirectory} disabled={controlledRun}>
-                                        <span className="material-symbols-outlined">folder_open</span>
-                                        <span>{controlledRun ? "路径已锁定" : "浏览目录"}</span>
-                                    </button>
-                                </div>
-                                <p className="field-help">{controlledRun ? "当前为受控前端复跑，本轮输出目录由诊断上下文锁定。" : "系统会在此目录下继续按发票类型落盘，并生成待人工复核目录。"}</p>
+                        <div className="field">
+                            <span className="field__label">授权码</span>
+                            <div className="row">
+                                <SecretInput
+                                    label="授权码"
+                                    placeholder="请输入邮箱授权码"
+                                    value={settings.auth_code}
+                                    visible={showAuthCode}
+                                    onToggle={() => setShowAuthCode((current) => !current)}
+                                    onChange={(value) => updateSetting("auth_code", value)}
+                                />
+                                <button type="button" className="btn" data-action="test-email" onClick={handleTestEmailAuth} disabled={emailTesting}>
+                                    {emailTesting ? "测试中..." : "测试邮箱授权码"}
+                                </button>
                             </div>
-                        </section>
-                    </div>
+                            {emailStatus.status !== "idle" ? <InlineStatus tone={toneFromAsyncStatus(emailStatus.status)}>{emailStatus.message}</InlineStatus> : null}
+                        </div>
+                    </Card>
 
-                    <div className="settings-column">
-                        <section className="surface-card">
-                            <SectionHeader icon="psychology" title="智能处理引擎" indicator={<StatusPill tone="success" icon="auto_awesome">GLM</StatusPill>} />
-                            <div className="card-stack card-stack--compact">
-                                <div className="field-block">
-                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-                                        <label className="field-label">GLM API Key</label>
-                                        <a className="field-inline-action" href={ZHIPU_PLATFORM_URL} target="_blank" rel="noreferrer"><span className="material-symbols-outlined" style={{ fontSize: 14 }}>open_in_new</span><span>购买 API / 获取额度</span></a>
-                                    </div>
-                                    <div className="field-row">
-                                        <div className="field-shell" style={{ flex: 1 }}>
-                                            <span className="field-icon material-symbols-outlined">vpn_key</span>
-                                            <input type={showApiKey ? "text" : "password"} className="field-input u-mono" placeholder="sk-..." value={settings.api_key} onChange={(event) => updateSetting("api_key", event.target.value)} />
-                                            <button type="button" className="field-mask-toggle" onClick={() => setShowApiKey((current) => !current)}><span className="material-symbols-outlined">{showApiKey ? "visibility" : "visibility_off"}</span></button>
-                                        </div>
-                                        <button type="button" className="btn btn--secondary btn--sm" onClick={handleTestConnection} disabled={apiStatus.status === "testing"}>
-                                            <span className="material-symbols-outlined">{apiStatus.status === "testing" ? "sync" : "link"}</span>
-                                            <span>{apiStatus.status === "testing" ? "测试中..." : "测试 API Key"}</span>
-                                        </button>
-                                    </div>
-                                    {apiStatus.status === "idle" ? <p className="field-help">额度不足时会直接提示，后续处理页也会同步显示 quota 相关警告。</p> : null}
-                                    {apiStatus.status !== "idle" ? <InlineStatus tone={toneFromAsyncStatus(apiStatus.status)}>{apiStatus.message}</InlineStatus> : null}
-                                </div>
+                    <Card title="保存位置" aside={controlledRun ? <LockedMark /> : null}>
+                        <div className="row">
+                            <div className={joinClasses("input", "is-readonly", !settings.save_path && "is-invalid")}>
+                                <input type="text" readOnly className="mono" aria-label="保存位置" value={settings.save_path} placeholder="请选择保存发票的文件夹" title={settings.save_path} />
                             </div>
-                        </section>
+                            <button type="button" className="btn" data-action="choose-directory" onClick={handleChooseDirectory} disabled={controlledRun}>
+                                <Icon name="folder_open" />
+                                <span>浏览</span>
+                            </button>
+                        </div>
+                        <p className={joinClasses("help", !settings.save_path && !controlledRun && "help--error")}>{savePathHelp}</p>
+                    </Card>
+                </div>
 
-                        <section className="surface-card surface-card--compact settings-date-card">
-                            <SectionHeader icon="calendar_month" title="提取时间范围" indicator={controlledRun ? <StatusPill tone="info" icon="lock">已锁定</StatusPill> : null} />
-                            <div className="card-stack card-stack--compact">
-                                <div className="field-row field-row--dates settings-date-row">
-                                    <DateField label="开始日期" value={runSettings.date_from} onChange={(value) => setDateValue("date_from", value)} disabled={controlledRun} />
-                                    <span className="field-separator">—</span>
-                                    <DateField label="结束日期" value={runSettings.date_to} onChange={(value) => setDateValue("date_to", value)} disabled={controlledRun} />
-                                </div>
-                                {controlledRun ? <p className="field-help field-help--subtle">当前为受控复跑，日期范围已按上下文锁定。</p> : <p className="field-help field-help--subtle">确认起止日期后可直接开始提取，本页不再进入独立确认流程。</p>}
+                <div className="settings-col">
+                    <Card title="发票识别">
+                        <div className="field">
+                            <div className="field__label-row">
+                                <span className="field__label">GLM API Key</span>
+                                <a className="link" href={ZHIPU_PLATFORM_URL} target="_blank" rel="noreferrer">
+                                    <span>购买 API / 获取额度</span>
+                                    <Icon name="open_in_new" />
+                                </a>
                             </div>
-                        </section>
+                            <div className="row">
+                                <SecretInput
+                                    label="API Key"
+                                    placeholder="sk-..."
+                                    value={settings.api_key}
+                                    visible={showApiKey}
+                                    onToggle={() => setShowApiKey((current) => !current)}
+                                    onChange={(value) => updateSetting("api_key", value)}
+                                />
+                                <button type="button" className="btn" data-action="test-api" onClick={handleTestConnection} disabled={apiTesting}>
+                                    {apiTesting ? "测试中..." : "测试 API Key"}
+                                </button>
+                            </div>
+                            {apiStatus.status === "idle"
+                                ? <p className="help">额度不足时，这里和处理中心都会给出提示。</p>
+                                : <InlineStatus tone={toneFromAsyncStatus(apiStatus.status)}>{apiStatus.message}</InlineStatus>}
+                        </div>
+                    </Card>
 
-                        <section className="surface-card">
-                            <SectionHeader icon="business" title="公司配置" indicator={<StatusPill tone={settings.company && settings.company.trim() ? "success" : "warning"} icon="apartment">购买方校验</StatusPill>} />
-                            <div className="card-stack card-stack--compact">
-                                <div className="field-block">
-                                    <label className="field-label">公司 <span className="field-required">*</span></label>
-                                    <div className={joinClasses("field-shell", !settings.company || !settings.company.trim() ? "field-shell--error" : "") }>
-                                        <span className="field-icon material-symbols-outlined">domain</span>
-                                        <input type="text" className="field-input" placeholder="填写用于匹配购买方的公司名称" value={settings.company || ""} onChange={(event) => updateSetting("company", event.target.value)} />
-                                    </div>
-                                    {!settings.company || !settings.company.trim()
-                                        ? <p className="field-help field-help--subtle">填写公司名称后按购买方字段匹配。</p>
-                                        : <p className="field-help field-help--subtle">按购买方包含“{settings.company.trim()}”进行匹配；明确不匹配的票据会单独进入“非目标公司发票”。</p>}
-                                </div>
+                    <Card title="时间范围" aside={controlledRun ? <LockedMark /> : null}>
+                        <div className="row">
+                            <DateField label="开始日期" value={runSettings.date_from} onChange={(value) => setDateValue("date_from", value)} disabled={controlledRun} invalid={!!dateError} />
+                            <span>至</span>
+                            <DateField label="结束日期" value={runSettings.date_to} onChange={(value) => setDateValue("date_to", value)} disabled={controlledRun} invalid={!!dateError} />
+                        </div>
+                        {dateError
+                            ? <p className="help help--error">{dateError}</p>
+                            : <p className="help">{controlledRun ? "本次复跑的日期范围已固定。" : "默认提取最近 30 天，可按需调整起止日期。"}</p>}
+                    </Card>
+
+                    <Card title="公司">
+                        <div className="field">
+                            <label className="field__label" htmlFor="company-name">公司名称 <span className="req">必填</span></label>
+                            <div className={joinClasses("input", !company && "is-invalid")}>
+                                <input id="company-name" type="text" placeholder="填写用于匹配购买方的公司名称" value={settings.company || ""} onChange={(event) => updateSetting("company", event.target.value)} />
                             </div>
-                        </section>
-                    </div>
+                            <p className="help">
+                                {company
+                                    ? `按购买方包含“${company}”进行匹配；明确不匹配的票据会单独进入“非目标公司发票”。`
+                                    : "填写公司名称后按购买方字段匹配。"}
+                            </p>
+                        </div>
+                    </Card>
                 </div>
             </div>
         </AppShell>
@@ -1140,8 +1092,11 @@ function SettingsPage({ onOpenDisclaimer }) {
 function ProcessingPage({ onOpenDisclaimer }) {
     const navigate = useNavigate();
     const [progressState, setProgressState] = useState(DEFAULT_PROGRESS);
+    const [elapsedSeconds, setElapsedSeconds] = useState(null);
+    const [pollError, setPollError] = useState("");
+    const [actionError, setActionError] = useState("");
     const redirectRef = useRef(false);
-    const terminalBodyRef = useRef(null);
+    const logBodyRef = useRef(null);
 
     useEffect(() => {
         let active = true;
@@ -1150,13 +1105,18 @@ function ProcessingPage({ onOpenDisclaimer }) {
             try {
                 const data = await callApi("get_progress");
                 if (!active || !data) return;
+                setElapsedSeconds(resolveElapsedSeconds(data));
+                setPollError("");
                 setProgressState({ ...DEFAULT_PROGRESS, ...data, stats: Object.assign({}, DEFAULT_PROGRESS.stats, data.stats || {}) });
                 if (!redirectRef.current && ["completed", "failed"].includes(data.run_state) && !data.is_running) {
                     redirectRef.current = true;
                     setTimeout(() => navigate("/analysis"), 1200);
                 }
             } catch (error) {
-                if (active) setProgressState((current) => ({ ...current, last_error: error.message || "获取进度失败。" }));
+                if (!active) return;
+                const message = error.message || "获取进度失败。";
+                setProgressState((current) => ({ ...current, last_error: message }));
+                setPollError(message);
             }
         };
         poll();
@@ -1169,71 +1129,96 @@ function ProcessingPage({ onOpenDisclaimer }) {
 
     async function handleStop() {
         if (!progressState.can_stop) return;
+        setActionError("");
         try {
             const result = await callApi("stop_processing");
-            if (!result || !result.success) window.alert(result && result.message ? result.message : "停止指令发送失败。");
+            if (!result || !result.success) setActionError(result && result.message ? result.message : "停止指令发送失败。");
         } catch (error) {
-            window.alert(error.message || "停止指令发送失败。");
+            setActionError(error.message || "停止指令发送失败。");
         }
     }
 
     const stats = progressState.stats || DEFAULT_PROGRESS.stats;
     const logs = progressState.logs || [];
-    const statusTone = progressState.run_state === "failed" ? "error" : progressState.run_state === "completed" ? "success" : progressState.is_running ? "info" : "neutral";
-    const statusLabel = progressState.run_state === "failed" ? "处理失败" : progressState.run_state === "completed" ? "处理完成" : progressState.is_running ? "实时连接已建立" : UI_COPY.pages.processing.statusWaiting;
+    const percent = clampPercent(progressState.progress);
+    const runState = progressState.run_state;
+    const failed = runState === "failed";
+    const completed = runState === "completed";
+    const runLabel = failed
+        ? "处理失败，正在打开结果分析"
+        : completed
+            ? "处理完成，正在打开结果分析"
+            : progressState.is_running
+                ? "正在处理"
+                : "当前没有运行中的任务";
 
     useEffect(() => {
-        if (!terminalBodyRef.current) return;
-        terminalBodyRef.current.scrollTop = terminalBodyRef.current.scrollHeight;
+        if (!logBodyRef.current) return;
+        logBodyRef.current.scrollTop = logBodyRef.current.scrollHeight;
     }, [logs, progressState.is_running, progressState.stop_requested]);
 
     return (
         <AppShell
             active="processing"
             onOpenDisclaimer={onOpenDisclaimer}
-            contentScrollable={false}
-            footerLeft={<p className="footer-meta">{UI_COPY.pages.processing.closeHint}</p>}
-            footerRight={<StatusPill tone={statusTone} icon={progressState.is_running ? "radar" : "schedule"}>{statusLabel}</StatusPill>}
+            title={UI_COPY.pages.processing.title}
+            commandLeft={<span className="command-bar__hint">{UI_COPY.pages.processing.closeHint}</span>}
+            commandRight={<span className="command-bar__hint">{runLabel}</span>}
         >
-            <div className="page-wrap page-wrap--processing">
-                <PageHeader eyebrow={UI_COPY.pages.processing.eyebrow} title={UI_COPY.pages.processing.title} />
+            {pollError ? <NoticeBox tone="error">无法获取最新进度：{pollError}</NoticeBox> : null}
+            {actionError ? <NoticeBox tone="error" onClose={() => setActionError("")}>{actionError}</NoticeBox> : null}
 
-                <section className="surface-card surface-card--hero">
-                    <div className="progress-hero">
-                        <div className="progress-main">
-                            <div>
-                                <p className="progress-kicker">{UI_COPY.pages.processing.currentOperation}</p>
-                                <h2 className="progress-title">{progressState.status_text}</h2>
-                                <p className="progress-meta">{progressState.stop_requested ? UI_COPY.pages.processing.stopDetail : UI_COPY.pages.processing.processingDetail}</p>
-                            </div>
-                            <div className="progress-actions">
-                                <div className="progress-value"><strong className="u-tabular">{progressState.progress}%</strong><span>{UI_COPY.pages.processing.progressLabel}</span></div>
-                                <button type="button" className="btn btn--danger" onClick={handleStop} disabled={!progressState.can_stop}><span className="material-symbols-outlined">{progressState.stop_requested ? "sync" : "close"}</span><span>{progressState.stop_requested ? "正在停止..." : "停止运行"}</span></button>
-                            </div>
-                        </div>
-                        <div className="progress-track"><div className="progress-fill" style={{ width: `${progressState.progress}%` }}></div></div>
-                        <div className="progress-caption"><span className="material-symbols-outlined">sync</span><span>{progressState.stop_requested ? UI_COPY.pages.processing.stopPending : UI_COPY.pages.processing.liveRefresh}</span></div>
-                        {progressState.last_error && progressState.run_state === "failed" ? <NoticeBox tone="error">{progressState.last_error}</NoticeBox> : null}
-                        {progressState.quota_exhausted && progressState.quota_message ? <NoticeBox tone="warning">{progressState.quota_message}</NoticeBox> : null}
-                        {progressState.stop_requested && progressState.run_state !== "failed" ? <NoticeBox tone="warning">{UI_COPY.pages.processing.stopNotice}</NoticeBox> : null}
+            <section className="card progress-card">
+                <div className="progress-card__top">
+                    <div>
+                        <p className="progress-card__caption">{UI_COPY.pages.processing.currentStep}</p>
+                        <h2 className="progress-card__title">{safeText(progressState.status_text, DEFAULT_PROGRESS.status_text)}</h2>
                     </div>
-                </section>
-
-                <div className="metrics-grid">
-                    <div className="metric-card metric-card--blue"><div className="metric-card__icon"><span className="material-symbols-outlined">mail</span></div><div className="metric-card__copy"><p className="metric-card__label">已扫描邮件</p><p className="metric-card__value u-tabular">{stats.emails || 0}</p></div></div>
-                    <div className="metric-card metric-card--green"><div className="metric-card__icon"><span className="material-symbols-outlined">description</span></div><div className="metric-card__copy"><p className="metric-card__label">已识别发票</p><p className="metric-card__value u-tabular">{stats.invoices || 0}</p></div></div>
-                    <div className="metric-card metric-card--amber"><div className="metric-card__icon"><span className="material-symbols-outlined">warning</span></div><div className="metric-card__copy"><p className="metric-card__label">异常处理</p><p className="metric-card__value u-tabular">{stats.errors || 0}</p></div></div>
+                    <div className="progress-card__right">
+                        <span className="progress-card__percent num">{percent}%</span>
+                        <button type="button" className="btn btn--danger" data-action="stop" onClick={handleStop} disabled={!progressState.can_stop}>
+                            <Icon name={progressState.stop_requested ? "hourglass_top" : "stop_circle"} />
+                            <span>{progressState.stop_requested ? "正在停止..." : "停止运行"}</span>
+                        </button>
+                    </div>
                 </div>
+                <div className="progress-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+                    <div className={joinClasses("progress-bar__fill", completed && "progress-bar__fill--done", failed && "progress-bar__fill--failed")} style={{ width: `${percent}%` }}></div>
+                </div>
+                <div className="facts">
+                    <div className="fact"><span className="fact__label">已用时</span><span className="fact__value num">{formatElapsed(elapsedSeconds)}</span></div>
+                    <div className="fact"><span className="fact__label">已扫描邮件</span><span className="fact__value num">{stats.emails || 0}</span></div>
+                    <div className="fact"><span className="fact__label">已识别发票</span><span className="fact__value num">{stats.invoices || 0}</span></div>
+                    <div className="fact"><span className="fact__label">异常</span><span className={joinClasses("fact__value", "num", Number(stats.errors || 0) > 0 && "fact__value--bad")}>{stats.errors || 0}</span></div>
+                </div>
+                {progressState.last_error && failed ? <NoticeBox tone="error">{progressState.last_error}</NoticeBox> : null}
+                {progressState.quota_exhausted && progressState.quota_message ? <NoticeBox tone="warning">{progressState.quota_message}</NoticeBox> : null}
+                {progressState.stop_requested && !failed ? <NoticeBox tone="warning">{UI_COPY.pages.processing.stopNotice}</NoticeBox> : null}
+            </section>
 
-                <section className="surface-card surface-card--terminal processing-terminal" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-                    <div className="terminal-head"><div className="terminal-title"><span className="material-symbols-outlined">terminal</span><span>实时执行日志</span></div><div className="terminal-dots"><span className="terminal-dot"></span><span className="terminal-dot"></span><span className="terminal-dot"></span></div></div>
-                    <div ref={terminalBodyRef} className="terminal-body">
-                        <p className="terminal-intro">-- 发票助手引擎已连接 --<br />-- 进度与日志实时刷新中 --</p>
-                        {logs.map((log, index) => <div key={`${log.time || "log"}-${index}`} className="terminal-line"><span className="terminal-time">{safeText(log.time, "[实时]")}</span><span className={resolveLogToneClass(log)}>{safeText(log.type, "LOG")}</span><span className="terminal-text">{safeText(log.msg, "-")}</span></div>)}
-                        {progressState.is_running ? <div className="terminal-line" style={{ marginTop: 4 }}><span className="terminal-time">[实时]</span><span className="terminal-kind terminal-kind--info">状态</span><span className="terminal-text">{progressState.stop_requested ? "正在安全停止..." : "任务持续执行中..."}<span className="terminal-cursor"></span></span></div> : null}
-                    </div>
-                </section>
-            </div>
+            <section className="card log-card">
+                <div className="card__head">
+                    <span>处理日志</span>
+                    {logs.length > 0 ? <small>共 {logs.length} 条，最新的在最下面</small> : null}
+                </div>
+                <div ref={logBodyRef} className="log-scroll">
+                    {logs.length === 0 ? (
+                        <p className="empty-state">{UI_COPY.pages.processing.emptyLog}</p>
+                    ) : (
+                        <table className="log-table">
+                            <tbody>
+                                {logs.map((log, index) => (
+                                    <tr key={`${log.time || "log"}-${index}`}>
+                                        <td className="log-table__time mono num">{formatLogTime(log.time)}</td>
+                                        <td className={joinClasses("log-table__kind", resolveLogToneClass(log))}>{formatLogKind(log.type)}</td>
+                                        <td className="log-table__msg">{safeText(log.msg, "-")}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    )}
+                </div>
+            </section>
         </AppShell>
     );
 }
@@ -1322,42 +1307,67 @@ function buildResultStatusText(successCount, manualCheckCount, retentionCount, p
     return "本轮尚未生成可展示的结果记录。";
 }
 
-function ResultSummaryCard({ icon, label, value, helper, tone = "info" }) {
+function SummaryRow({ label, count, text, path, tone = "", action }) {
     return (
-        <section className={joinClasses("stat-card", `stat-card--${tone}`)}>
-            <div className="stat-card__top">
-                <div className="stat-card__icon"><span className="material-symbols-outlined">{icon}</span></div>
-                <div className="stat-card__copy"><p className="stat-card__label">{label}</p><p className="stat-card__value u-tabular">{value}</p></div>
+        <tr className={joinClasses(tone === "warning" && "is-warning", tone === "error" && "is-error")}>
+            <td className="summary-table__label">{label}</td>
+            <td className="summary-table__count num">{count}</td>
+            <td className="summary-table__text">
+                {text}
+                {path ? <span className="summary-table__path mono trunc" title={path}>{path}</span> : null}
+            </td>
+            <td className="summary-table__action">
+                {action ? (
+                    <button type="button" className="btn" data-action={action.key} onClick={action.onClick} disabled={action.disabled}>
+                        <Icon name="folder_open" />
+                        <span>{action.label}</span>
+                    </button>
+                ) : null}
+            </td>
+        </tr>
+    );
+}
+
+function TableCard({ title, count, unit, extra, columns, rows, emptyText, renderRow }) {
+    return (
+        <section className="card card--table">
+            <div className="card__head">
+                <span className="card__head-title">
+                    <span>{title}</span>
+                    <small>共 {count} {unit}</small>
+                </span>
+                {extra}
             </div>
-            <p className="stat-card__helper">{helper}</p>
+            {rows.length === 0 ? (
+                <p className="empty-state">{emptyText}</p>
+            ) : (
+                <table className="data-table">
+                    <colgroup>{columns.map((column) => <col key={column.label} style={column.width ? { width: column.width } : undefined} />)}</colgroup>
+                    <thead>
+                        <tr>{columns.map((column) => <th key={column.label} className={column.className}>{column.label}</th>)}</tr>
+                    </thead>
+                    <tbody>{rows.map(renderRow)}</tbody>
+                </table>
+            )}
         </section>
     );
 }
 
-function ResultToolbarButton({ icon, label, onClick, disabled = false, primary = false }) {
-    return <button type="button" className={joinClasses("btn", primary ? "btn--primary" : "btn--secondary", "btn--sm")} onClick={onClick} disabled={disabled}><span className="material-symbols-outlined">{icon}</span><span>{label}</span></button>;
-}
+const PENDING_COLUMNS = [
+    { label: "分类", width: "112px" },
+    { label: "日期", width: "108px" },
+    { label: "销售方" },
+    { label: "原因" },
+    { label: "文件" },
+];
 
-function ResultActionBanner({ tone = "warning", icon, eyebrow, title, text, buttonLabel, onClick, disabled = false, pathText = "", chips = null }) {
-    return (
-        <section className={joinClasses("manual-banner", tone === "neutral" && "manual-banner--calm", tone === "neutral" && "manual-banner--output")}>
-            <div className="manual-banner__lead">
-                <div className="manual-banner__icon"><span className="material-symbols-outlined">{icon}</span></div>
-                <div>
-                    <p className="manual-banner__eyebrow">{eyebrow}</p>
-                    <p className="manual-banner__title">{title}</p>
-                    <p className="manual-banner__text">{text}</p>
-                    {pathText ? <p className="manual-banner__path u-mono" title={pathText}>{pathText}</p> : null}
-                    {chips}
-                </div>
-            </div>
-            <button type="button" className="btn btn--secondary" onClick={onClick} disabled={disabled}>
-                <span className="material-symbols-outlined">{icon}</span>
-                <span>{buttonLabel}</span>
-            </button>
-        </section>
-    );
-}
+const SUCCESS_COLUMNS = [
+    { label: "开票日期", width: "108px" },
+    { label: "销售方" },
+    { label: "金额", width: "120px", className: "is-amount" },
+    { label: "分类", width: "120px" },
+    { label: "文件" },
+];
 
 function AnalysisPage({ onOpenDisclaimer }) {
     const navigate = useNavigate();
@@ -1371,6 +1381,7 @@ function AnalysisPage({ onOpenDisclaimer }) {
     const [quotaExhausted, setQuotaExhausted] = useState(false);
     const [lastExportPath, setLastExportPath] = useState("");
     const [loadingError, setLoadingError] = useState("");
+    const [actionError, setActionError] = useState("");
     const [exporting, setExporting] = useState(false);
 
     useEffect(() => {
@@ -1413,15 +1424,29 @@ function AnalysisPage({ onOpenDisclaimer }) {
     const totalResultCount = successCount + pendingCount;
     const statusText = buildResultStatusText(successCount, manualCheckCount, retentionCount, processingErrorCount);
     const groupedVisible = groupedErrors.filter((group) => Number(group.count || group.items.length || 0) > 0);
+    const pendingRows = useMemo(
+        () => groupedErrors.flatMap((group) => group.items.map((item) => ({ ...item, groupKey: group.key, groupLabel: group.label }))),
+        [groupedErrors]
+    );
+
+    async function runFolderAction(action, fallbackMessage) {
+        setActionError("");
+        try {
+            const result = await action();
+            if (result && result.success === false) throw new Error(result.message || fallbackMessage);
+        } catch (error) {
+            setActionError(error.message || fallbackMessage);
+        }
+    }
 
     async function handleOpenOutput() {
         const target = outputPath || parentFolder(manualCheckPath);
         if (!target) return;
-        await callApi("open_folder", target);
+        await runFolderAction(() => callApi("open_folder", target), "打开输出目录失败。");
     }
 
     async function handleOpenManualCheck() {
-        await callApi("open_manual_check_folder");
+        await runFolderAction(() => callApi("open_manual_check_folder"), "打开待人工复核文件夹失败。");
     }
 
     async function openExportedSummary(path) {
@@ -1432,6 +1457,7 @@ function AnalysisPage({ onOpenDisclaimer }) {
 
     async function handleExport() {
         setExporting(true);
+        setActionError("");
         try {
             const result = await callApi("export_run_summary", outputPath || "");
             if (result && result.success) {
@@ -1439,75 +1465,116 @@ function AnalysisPage({ onOpenDisclaimer }) {
                 setLastExportPath(exportedPath);
                 await openExportedSummary(exportedPath);
             } else {
-                window.alert((result && result.message) || "导出失败。");
+                setActionError((result && result.message) || "导出失败。");
             }
         } catch (error) {
-            window.alert(error.message || "导出失败。");
+            setActionError(error.message || "导出失败。");
         } finally {
             setExporting(false);
         }
     }
 
-    const summaryCards = [
-        { key: "success", icon: "task_alt", label: "处理成功", value: successCount, helper: successCount > 0 ? "归档文件已写入输出目录。" : "当前还没有成功记录。", tone: "success" },
-        { key: "retention", icon: "inventory_2", label: "暂存记录", value: retentionCount, helper: retentionCount > 0 ? "系统已保全但未纳入成功归档，可按需导出查看。" : "当前没有暂存记录。", tone: "info" },
-        { key: "manual", icon: "folder_open", label: "待人工复核", value: manualCheckCount, helper: manualCheckCount > 0 ? "这是当前需要优先处理的内容。" : "当前没有待人工复核项。", tone: manualCheckCount > 0 ? "warning" : "info" },
-    ];
-
     return (
         <AppShell
             active="analysis"
             onOpenDisclaimer={onOpenDisclaimer}
-            contentScrollable={false}
-            footerLeft={<button type="button" className="btn btn--ghost" onClick={() => navigate("/")}><span className="material-symbols-outlined">add_circle</span><span>开始新批次</span></button>}
-            footerRight={lastExportPath ? <p className="footer-meta">最近导出: {fileNameFromPath(lastExportPath)}</p> : null}
+            title={UI_COPY.pages.analysis.title}
+            description={`共整理 ${totalResultCount} 条结果记录。${statusText}`}
+            commandLeft={
+                <button type="button" className="btn" data-action="new-batch" onClick={() => navigate("/")}>
+                    <Icon name="add" />
+                    <span>开始新批次</span>
+                </button>
+            }
+            commandRight={
+                <>
+                    {lastExportPath ? <span className="command-bar__hint trunc" title={lastExportPath}>最近导出：{fileNameFromPath(lastExportPath)}</span> : null}
+                    <button type="button" className="btn btn--primary" data-action="export" onClick={handleExport} disabled={exporting}>
+                        <Icon name={exporting ? "hourglass_top" : "download"} />
+                        <span>{exporting ? "导出中..." : "导出结果明细"}</span>
+                    </button>
+                </>
+            }
         >
-            <div className="page-wrap page-wrap--analysis">
-                <PageHeader eyebrow={UI_COPY.pages.analysis.eyebrow} title={UI_COPY.pages.analysis.title} />
+            {loadingError ? <NoticeBox tone="error">{loadingError}</NoticeBox> : null}
+            {actionError ? <NoticeBox tone="error" onClose={() => setActionError("")}>{actionError}</NoticeBox> : null}
+            {quotaExhausted && quotaMessage ? <NoticeBox tone="warning">{quotaMessage}</NoticeBox> : null}
 
-                <section className="surface-card surface-card--hero">
-                    <div style={{ padding: 18, display: "flex", flexDirection: "column", gap: 16 }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 16, flexWrap: "wrap" }}>
-                            <div>
-                                <p className="progress-kicker">{UI_COPY.pages.analysis.statusSummary}</p>
-                                <h2 className="progress-title">{UI_COPY.pages.analysis.resultTitle}</h2>
-                                <p className="progress-meta">共整理 <strong className="u-tabular">{totalResultCount}</strong> 条结果记录。{statusText}</p>
-                            </div>
-                            <div className="footer-cluster">
-                                <ResultToolbarButton icon={exporting ? "sync" : "download"} label={exporting ? "导出中..." : "导出结果明细"} onClick={handleExport} disabled={exporting} primary />
-                            </div>
-                        </div>
-                        <div className="cards-grid">{summaryCards.map((card) => <ResultSummaryCard key={card.key} {...card} />)}</div>
-                        {quotaExhausted && quotaMessage ? <NoticeBox tone="warning">{quotaMessage}</NoticeBox> : null}
-                        {processingErrorCount > 0 ? <NoticeBox tone="warning">检测到 {processingErrorCount} 条真实异常，请通过“导出结果明细”继续排查。</NoticeBox> : null}
-                    </div>
-                </section>
+            <section className="card card--table">
+                <div className="card__head"><span>结果汇总</span></div>
+                <table className="summary-table">
+                    <tbody>
+                        <SummaryRow
+                            label="处理成功"
+                            count={successCount}
+                            text={successCount > 0 ? "归档文件已写入输出目录。" : "当前还没有成功记录。"}
+                            path={outputPath}
+                            action={{ key: "open-output", label: "打开输出目录", onClick: handleOpenOutput, disabled: !outputPath }}
+                        />
+                        <SummaryRow
+                            label="待人工复核"
+                            count={manualCheckCount}
+                            tone={manualCheckCount > 0 ? "warning" : ""}
+                            text={manualCheckCount > 0 ? "需要优先处理，请到“待人工复核”文件夹查看这些记录。" : "当前没有待人工复核记录。"}
+                            action={{ key: "open-manual", label: "打开待人工复核", onClick: handleOpenManualCheck, disabled: !manualCheckCount }}
+                        />
+                        <SummaryRow
+                            label="暂存记录"
+                            count={retentionCount}
+                            text={retentionCount > 0 ? "已保全但未纳入成功归档，可通过导出明细查看。" : "当前没有暂存记录。"}
+                        />
+                        <SummaryRow
+                            label="真实异常"
+                            count={processingErrorCount}
+                            tone={processingErrorCount > 0 ? "error" : ""}
+                            text={processingErrorCount > 0 ? `检测到 ${processingErrorCount} 条真实异常，请通过“导出结果明细”继续排查。` : "当前没有真实异常。"}
+                        />
+                    </tbody>
+                </table>
+            </section>
 
-                {loadingError ? <NoticeBox tone="error">{loadingError}</NoticeBox> : null}
-                {manualCheckCount > 0 ? (
-                    <ResultActionBanner
-                        icon="folder_open"
-                        eyebrow={UI_COPY.pages.analysis.reviewTitle}
-                        title={`检测到 ${manualCheckCount} 条待人工复核记录`}
-                        text={UI_COPY.pages.analysis.reviewReady}
-                        chips={groupedVisible.length > 0 ? <div className="group-strip group-strip--inline">{groupedVisible.map((group) => <span key={group.key} className={joinClasses("group-chip", resolveGroupTone(group.key))}><span>{group.label}</span><span className="u-tabular">{Number(group.count || group.items.length || 0)}</span></span>)}</div> : null}
-                        buttonLabel="打开待人工复核"
-                        onClick={handleOpenManualCheck}
-                        disabled={!manualCheckCount}
-                    />
+            <TableCard
+                title="需要处理的记录"
+                count={pendingRows.length}
+                unit="条"
+                extra={groupedVisible.length > 0 ? (
+                    <span className="tag-strip">
+                        {groupedVisible.map((group) => (
+                            <span key={group.key} className={joinClasses("tag", resolveGroupTone(group.key))}>{group.label} {Number(group.count || group.items.length || 0)}</span>
+                        ))}
+                    </span>
                 ) : null}
-                <ResultActionBanner
-                    tone="neutral"
-                    icon="folder"
-                    eyebrow="输出目录"
-                    title={outputPath ? "归档结果与暂存记录已写入输出目录" : "当前还没有可打开的输出目录"}
-                    text={outputPath ? "成功归档文件、暂存记录和导出结果都可以从这里继续查看。" : "待本轮生成结果后，可从这里直接打开输出目录。"}
-                    pathText={outputPath || ""}
-                    buttonLabel="打开输出目录"
-                    onClick={handleOpenOutput}
-                    disabled={!outputPath}
-                />
-            </div>
+                columns={PENDING_COLUMNS}
+                rows={pendingRows}
+                emptyText="没有需要处理的记录。"
+                renderRow={(item) => (
+                    <tr key={`${item.groupKey}-${item.rowKey}`}>
+                        <td><span className={joinClasses("tag", resolveGroupTone(item.groupKey))}>{item.groupLabel}</span></td>
+                        <td className="num">{item.date}</td>
+                        <td title={item.merchant}>{item.merchant}</td>
+                        <td title={item.reason}>{item.reason}</td>
+                        <td className="is-file mono" title={item.path}>{item.path ? item.fileName : "--"}</td>
+                    </tr>
+                )}
+            />
+
+            <TableCard
+                title="处理成功的发票"
+                count={successInvoices.length}
+                unit="张"
+                columns={SUCCESS_COLUMNS}
+                rows={successInvoices}
+                emptyText="本轮还没有处理成功的发票。"
+                renderRow={(item) => (
+                    <tr key={item.key}>
+                        <td className="num">{item.date}</td>
+                        <td title={item.merchant}>{item.merchant}</td>
+                        <td className="is-amount num">{item.amount}</td>
+                        <td title={item.archiveType}>{item.archiveType}</td>
+                        <td className="is-file mono" title={item.path}>{item.path ? item.fileName : "--"}</td>
+                    </tr>
+                )}
+            />
         </AppShell>
     );
 }

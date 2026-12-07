@@ -333,7 +333,7 @@ def _ensure_expected_frontend_assets(current_dir):
 
     expected_html_markers = [
         "<title>InvoiceFlowAI</title>",
-        "color-scheme: dark;",
+        "color-scheme: light;",
     ]
     expected_js_markers = [
         'name: "InvoiceFlowAI"',

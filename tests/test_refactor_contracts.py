@@ -81,6 +81,11 @@ class WindowControlContractTests(unittest.TestCase):
         self.assertIn('callApi("close_window")', source)
         self.assertIn("window-traffic-button--maximize", source)
 
+    def test_startup_asset_check_accepts_current_templates(self):
+        import main
+
+        self.assertEqual(main._ensure_expected_frontend_assets(ROOT), ROOT / "templates" / "index.html")
+
     def test_frontend_uses_current_repository_link_without_stale_version_copy(self):
         source = (ROOT / "templates" / "index_app.js").read_text(encoding="utf-8")
         self.assertIn('githubUrl: "https://github.com/EthanYoQ/Invoice-Downloader"', source)
