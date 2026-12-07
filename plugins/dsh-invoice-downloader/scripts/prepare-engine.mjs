@@ -44,10 +44,13 @@ const engineSourceFiles = [
   'run_coordinator.py',
   'run_evidence.py',
   'run_lifecycle.py',
+  'run_progress.py',
   'run_state_store.py',
+  'url_classifier.py',
   'url_recovery_worker.py',
   'url_security.py',
   'url_trace_sanitizer.py',
+  'url_triage.py',
   'user_settings.py',
 ]
 const extensionSourceFiles = [
