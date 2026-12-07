@@ -41,6 +41,7 @@ _SAFE_TOKEN_FIELDS = frozenset(
         "target_host",
         "final_host",
         "final_host_class",
+        "engine",
     }
 )
 _SAFE_COUNT_FIELDS = frozenset(
