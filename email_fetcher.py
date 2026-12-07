@@ -41,6 +41,7 @@ from pinned_http import PinnedHttpTransport
 from url_classifier import DIRECT_FILE, NOISE, PLATFORM, classify_url
 from url_security import PublicUrlPolicy
 from url_trace_sanitizer import sanitize_url_for_log, stable_hash
+from email_channel import server_date_search_supported
 from mailbox_scanner import MailboxScanError, MailboxScanner, UnresolvedMailboxInputError
 from run_progress import Phase
 try:
@@ -1182,6 +1183,8 @@ class EmailFetcher:
         self.progress_callback = progress_callback
         self.phase_progress = phase_progress
         self.mail = None
+        self._deferred_date_window = (None, None, frozenset())
+        self.date_rejected_after_download = 0
         self._abort_requested = False
         self.certificate_error = False
         self.timeout_error = False
@@ -1436,7 +1439,12 @@ class EmailFetcher:
                     pass
                 logging.error("Error during logout: %s", type(e).__name__)
 
-    def fetch_emails_by_date(self, since_date, before_date=None, mailbox="INBOX"):
+    def fetch_emails_by_date(self, since_date, before_date=None, mailbox="INBOX", *, defer_interior_dates=False):
+        """返回按北京时间邮件日期落在窗口内的 UID。
+
+        defer_interior_dates 只给随后调用 extract_attachments 的调用方用：INTERNALDATE 离窗口边界足够远的
+        邮件不提前取 Date 头，extract_attachments 下载后按同一口径补判，窗口外的不进入后续流程。
+        """
         if not self.mail:
             logging.error("Not connected to IMAP server.")
             return []
@@ -1456,11 +1464,22 @@ class EmailFetcher:
         before = to_date(before_date, "before_date")
         self._emit_progress("正在读取邮箱 UID 并进行本地日期过滤。")
         try:
-            refs = self._mailbox_scanner().scan(since, before, mailbox=mailbox)
+            refs = self._mailbox_scanner().scan(
+                since,
+                before,
+                mailbox=mailbox,
+                server_date_search=server_date_search_supported(self.imap_server),
+                defer_interior_dates=defer_interior_dates,
+            )
         except MailboxScanError:
             self.abort()
             self.disconnect()
             raise
+        self._deferred_date_window = (
+            since,
+            before,
+            frozenset(ref.uid for ref in refs if ref.date_deferred),
+        )
         email_ids = [ref.uid for ref in refs]
         logging.info("Local UID date filter retained %s emails.", len(email_ids))
         self._emit_progress(f"本地日期过滤完成，最终保留 {len(email_ids)} 封邮件。")
@@ -1840,6 +1859,8 @@ class EmailFetcher:
         results = []
         ordered_email_ids = MailboxScanner.normalize_uids(email_ids)
         unresolved_email_ids = []
+        window_since, window_before, deferred_uids = self._deferred_date_window
+        self.date_rejected_after_download = 0
 
         def stage_candidate_file(base_dir, filename, payload):
             return _stage_candidate_file(base_dir, filename, payload)
@@ -1868,7 +1889,7 @@ class EmailFetcher:
         emails_done = 0
         self._report_phase(Phase.DOWNLOAD, emails_done, len(ordered_email_ids))
         for batch_index, message_batch in enumerate(
-            scanner.iter_message_batches(ordered_email_ids), start=1
+            scanner.iter_message_batches(ordered_email_ids, by_parts=True), start=1
         ):
             chunk = list(message_batch.requested_uids)
             prefetched_messages = dict(message_batch.messages)
@@ -1918,7 +1939,7 @@ class EmailFetcher:
                         if attempt_index == 0 and e_id in prefetched_messages:
                             raw_message_bytes = prefetched_messages[e_id]
                             fetch_attempt = {
-                                "mode": "UID_BATCH_RFC822",
+                                "mode": "UID_BATCH_PARTS" if e_id in message_batch.partial_uids else "UID_BATCH_RFC822",
                                 "status": "OK",
                                 "has_tuple_payload": True,
                                 "raw_bytes_len": len(raw_message_bytes),
@@ -1973,6 +1994,12 @@ class EmailFetcher:
                         continue
 
                     msg = selected_msg
+                    if e_id in deferred_uids and not MailboxScanner.message_in_window(
+                        MailboxScanner.parse_date_header(msg.get("Date")), window_since, window_before
+                    ):
+                        email_diag["terminal_status"] = "outside_date_window_after_download"
+                        self.date_rejected_after_download += 1
+                        continue
                     subject = email_diag["subject"]
                     sender = email_diag["sender"]
                     _, sender_addr = email.utils.parseaddr(sender)

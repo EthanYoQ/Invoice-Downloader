@@ -10,12 +10,15 @@ EMAIL_CHANNELS = {
         "imap_host": "imap.qq.com",
         "imap_port": 993,
         "requires_id_cmd": False,
+        # 不带括号和引号的 UID SEARCH SINCE/BEFORE 在 QQ 上实测与逐封 INTERNALDATE 结果一致
+        "server_date_search": True,
         "display": "QQ 邮箱",
     },
     "163.com": {
         "imap_host": "imap.163.com",
         "imap_port": 993,
         "requires_id_cmd": True,
+        "server_date_search": False,
         "display": "163 邮箱",
     },
 }
@@ -28,6 +31,14 @@ def resolve_channel(email_address: str) -> dict:
     """根据邮箱地址返回对应的通道配置。"""
     domain = email_address.rsplit("@", 1)[-1].lower() if "@" in email_address else ""
     return EMAIL_CHANNELS.get(domain, EMAIL_CHANNELS[_DEFAULT_DOMAIN])
+
+
+def server_date_search_supported(imap_host: str) -> bool:
+    """该 IMAP 服务器的按日期 SEARCH 是否经过实测可信。"""
+    return any(
+        channel["imap_host"] == imap_host and channel.get("server_date_search")
+        for channel in EMAIL_CHANNELS.values()
+    )
 
 
 def supported_domains() -> list[str]:

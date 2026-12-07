@@ -214,7 +214,9 @@ def test_iter_message_batches_caps_buffer_at_25_and_maps_each_uid_once():
     messages = {str(uid).encode(): _message(uid) for uid in range(1, 206)}
     calls = []
 
-    def fetch(uid_set, _query):
+    def fetch(uid_set, query):
+        if query != MailboxScanner.MESSAGE_QUERY:
+            return "ok", []
         calls.append(uid_set)
         requested = uid_set.split(b",")
         parts = []
@@ -251,7 +253,9 @@ def test_iter_message_batches_caps_buffer_at_25_and_maps_each_uid_once():
 def test_fetch_messages_deduplicates_input_and_rejects_payload_without_uid_metadata():
     calls = []
 
-    def fetch(uid_set, _query):
+    def fetch(uid_set, query):
+        if query != MailboxScanner.MESSAGE_QUERY:
+            return "ok", []
         calls.append(uid_set)
         if uid_set == b"10,11":
             return "ok", [(b"1 (RFC822", _message(10)), (b"2 (UID 11 RFC822", _message(11))]
@@ -360,3 +364,102 @@ def test_internaldate_prefilter_compresses_contiguous_uids_into_ranges():
         if command == "FETCH" and args[1] == MailboxScanner.INTERNALDATE_QUERY
     ]
     assert internaldate_calls == [(b"1:3,7,9:10", MailboxScanner.INTERNALDATE_QUERY)]
+
+
+class SearchMail(FakeUidMail):
+    """服务端 SEARCH 按条件返回预设结果；未预设的条件视为服务器出错。"""
+
+    def __init__(self, searches, fetch_handler):
+        super().__init__(b"", fetch_handler)
+        self.searches = searches
+
+    def uid(self, command, *args):
+        self.uid_calls.append((command, args))
+        if command.upper() == "SEARCH":
+            criteria = tuple(args[1:])
+            if criteria not in self.searches:
+                return "NO", [b"unsupported"]
+            return "ok", [self.searches[criteria]]
+        return self.fetch_handler(*args)
+
+
+def _headers_for(dates):
+    def fetch(uid_set, query):
+        assert query == MailboxScanner.HEADER_QUERY
+        return "ok", [
+            _header_part(index, int(uid), *dates[uid])
+            for index, uid in enumerate(uid_set.split(b","), 1)
+        ]
+    return fetch
+
+
+SENTINEL = ("BEFORE", "01-Jan-1990")
+WINDOW = ("SINCE", "30-Apr-2026", "BEFORE", "16-Jul-2026")
+INTERIOR = ("SINCE", "04-Jun-2026", "BEFORE", "11-Jun-2026")
+
+
+def test_server_search_replaces_per_message_internaldate_and_keeps_old_margin_semantics():
+    dates = {
+        b"2": ("Wed, 10 Jun 2026 10:00:00 +0800", "10-Jun-2026 10:00:00 +0800"),
+        b"4": ("Wed, 20 May 2026 10:00:00 +0800", "10-Jun-2026 10:00:00 +0800"),
+        b"5": ("Wed, 10 Jun 2026 10:00:00 +0800", "30-Apr-2026 10:00:00 +0800"),
+    }
+    mail = SearchMail({SENTINEL: b"", WINDOW: b"2 4 5"}, _headers_for(dates))
+
+    refs = MailboxScanner(mail).scan(dt.date(2026, 6, 1), dt.date(2026, 6, 14), server_date_search=True)
+
+    assert [ref.uid for ref in refs] == [b"2"]
+    assert ("SEARCH", (None, "ALL")) not in mail.uid_calls
+    assert all(args[1] != MailboxScanner.INTERNALDATE_QUERY for command, args in mail.uid_calls if command == "FETCH")
+
+
+def test_server_search_that_ignores_criteria_falls_back_to_internaldate_prefilter():
+    dates = {b"2": ("Wed, 10 Jun 2026 10:00:00 +0800", "10-Jun-2026 10:00:00 +0800")}
+    events = []
+
+    class AllMail(FakeUidMail):
+        def uid(self, command, *args):
+            if command.upper() == "SEARCH":
+                self.uid_calls.append((command, args))
+                return "ok", [b"2"]
+            return super().uid(command, *args)
+
+    mail = AllMail(b"2", _headers_for(dates), internal_dates={b"2": "10-Jun-2026 10:00:00 +0800"})
+    refs = MailboxScanner(mail, diagnostic_callback=events.append).scan(
+        dt.date(2026, 6, 1), dt.date(2026, 6, 14), server_date_search=True
+    )
+
+    assert [ref.uid for ref in refs] == [b"2"]
+    assert ("SEARCH", (None, "ALL")) in mail.uid_calls
+    assert {"event": "server_date_search_untrusted", "reason": "sentinel"} in events
+
+
+def test_interior_mail_skips_early_date_fetch_and_is_marked_for_post_download_check():
+    dates = {
+        b"2": ("Mon, 01 Jun 2026 10:00:00 +0800", "01-Jun-2026 10:00:00 +0800"),
+        b"4": ("Sun, 31 May 2026 23:00:00 +0800", "02-Jun-2026 10:00:00 +0800"),
+    }
+    header_sets = []
+
+    def fetch(uid_set, query):
+        header_sets.append(uid_set)
+        return _headers_for(dates)(uid_set, query)
+
+    mail = SearchMail({SENTINEL: b"", WINDOW: b"2 3 4", INTERIOR: b"3"}, fetch)
+    refs = MailboxScanner(mail).scan(
+        dt.date(2026, 6, 1), dt.date(2026, 6, 14), server_date_search=True, defer_interior_dates=True
+    )
+
+    assert header_sets == [b"2,4"]
+    assert [(ref.uid, ref.date_deferred) for ref in refs] == [(b"2", False), (b"3", True)]
+
+
+def test_interior_search_returning_non_candidates_disables_deferral():
+    dates = {uid: ("Wed, 10 Jun 2026 10:00:00 +0800", "10-Jun-2026 10:00:00 +0800") for uid in (b"2", b"3")}
+    mail = SearchMail({SENTINEL: b"", WINDOW: b"2 3", INTERIOR: b"3 99"}, _headers_for(dates))
+
+    refs = MailboxScanner(mail).scan(
+        dt.date(2026, 6, 1), dt.date(2026, 6, 14), server_date_search=True, defer_interior_dates=True
+    )
+
+    assert [(ref.uid, ref.date_deferred) for ref in refs] == [(b"2", False), (b"3", False)]

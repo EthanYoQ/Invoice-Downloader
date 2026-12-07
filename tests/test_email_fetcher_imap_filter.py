@@ -6,7 +6,7 @@ import pytest
 
 import email_fetcher as email_fetcher_module
 from email_fetcher import EmailFetcher
-from mailbox_scanner import MailboxScanError, UnresolvedMailboxInputError
+from mailbox_scanner import MailboxScanError, MailboxScanner, UnresolvedMailboxInputError
 
 
 def build_attachment_message(*, sender, subject, body, filename, payload=b"%PDF-1.4\n"):
@@ -117,7 +117,7 @@ class EmailFetcherImapFilterTests(unittest.TestCase):
 
         result = self._fetcher(mail).fetch_emails_by_date("2026-06-01", "2026-06-14")
 
-        self.assertEqual(mail.uid_calls[0], ("SEARCH", (None, "ALL")))
+        self.assertIn(("SEARCH", (None, "ALL")), mail.uid_calls)
         header_calls = [
             call for call in mail.uid_calls
             if call[0] == "FETCH" and "HEADER.FIELDS" in call[1][1]
@@ -205,7 +205,7 @@ class EmailFetcherImapFilterTests(unittest.TestCase):
 
         body_calls = [
             call for call in mail.uid_calls
-            if call[0] == "FETCH" and "HEADER.FIELDS" not in call[1][1]
+            if call[0] == "FETCH" and call[1][1] == MailboxScanner.MESSAGE_QUERY
         ]
         self.assertEqual(len(body_calls), 9)
         self.assertTrue(all(len(call[1][0].split(b",")) <= 25 for call in body_calls))
@@ -248,7 +248,7 @@ class EmailFetcherImapFilterTests(unittest.TestCase):
 
         body_sets = [
             call[1][0] for call in mail.uid_calls
-            if call[0] == "FETCH" and "HEADER.FIELDS" not in call[1][1]
+            if call[0] == "FETCH" and call[1][1] == MailboxScanner.MESSAGE_QUERY
         ]
         self.assertEqual(body_sets, [b"70,71,72,73,74,75,76,77,78,79,80", b"77"])
         self.assertEqual(len(result), 11)
@@ -659,3 +659,46 @@ def test_staging_write_file_exists_error_removes_partial_file(tmp_path, monkeypa
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_deferred_date_mail_outside_window_is_dropped_after_download(tmp_path):
+    def dated(uid, date_header):
+        message = EmailMessage()
+        message["From"] = "billing@example.com"
+        message["To"] = "invoice-user@example.com"
+        message["Subject"] = f"Invoice {uid}"
+        if date_header:
+            message["Date"] = date_header
+        message.set_content("Attached")
+        message.add_attachment(b"%PDF-1.4\n", maintype="application", subtype="pdf", filename=f"invoice-{uid}.pdf")
+        return message.as_bytes()
+
+    messages = {
+        b"3": dated(3, "Thu, 01 Jan 2015 10:00:00 +0800"),
+        b"6": dated(6, "Wed, 10 Jun 2026 10:00:00 +0800"),
+        b"7": dated(7, ""),
+    }
+
+    class Mail(FakeUidMail):
+        def uid(self, command, *args):
+            if command.upper() == "SEARCH":
+                self.uid_calls.append((command, args))
+                criteria = tuple(args[1:])
+                if criteria == ("BEFORE", "01-Jan-1990"):
+                    return "ok", [b""]
+                return "ok", [b"3 6 7"]
+            if args[1] != MailboxScanner.MESSAGE_QUERY and "HEADER.FIELDS" not in args[1]:
+                return "ok", []
+            return super().uid(command, *args)
+
+    mail = Mail(messages)
+    fetcher = EmailFetcher("invoice-user@example.com", "auth-code", staging_dir=str(tmp_path))
+    fetcher.mail = mail
+
+    email_ids = fetcher.fetch_emails_by_date("2026-06-01", "2026-06-14", defer_interior_dates=True)
+    results = fetcher.extract_attachments(email_ids)
+
+    assert email_ids == [b"3", b"6", b"7"]
+    assert not [call for call in mail.uid_calls if call[0] == "FETCH" and "HEADER.FIELDS" in call[1][1]]
+    assert sorted(item["email_id"] for item in results) == ["6", "7"]
+    assert fetcher.date_rejected_after_download == 1
