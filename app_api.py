@@ -2872,7 +2872,11 @@ class InvoiceAppAPI:
             DEFAULT_URL_RECOVERY_MAX_WORKERS,
             DeferredUrlRecoveryScheduler,
         )
-        from extraction_pipeline import ExtractionPipeline, SharedRuntimeRemoteExtractor
+        from extraction_pipeline import (
+            REMOTE_EXTRACTION_MAX_WORKERS,
+            ExtractionPipeline,
+            SharedRuntimeRemoteExtractor,
+        )
         from invoice_extractor import InvoiceExtractor
 
         candidates = CandidatePipeline().collect(attachments_info)
@@ -2963,7 +2967,7 @@ class InvoiceAppAPI:
         pipeline = ExtractionPipeline(
             local_parser=preflight,
             remote_extractor=remote,
-            max_workers=2,
+            max_workers=REMOTE_EXTRACTION_MAX_WORKERS,
             verified_ceiling=remote.verified_ceiling,
             stop_requested=lambda: bool(getattr(self, "_stop_requested", False)),
             progress_callback=progress_reporter(Phase.EXTRACT),

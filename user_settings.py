@@ -14,7 +14,9 @@ LEGACY_APP_DIR_NAMES = (
 SETTINGS_FILE_NAME = "user_settings.json"
 SENSITIVE_KEYS = {"auth_code", "api_key"}
 DEFAULT_OUTPUT_DIR_NAME = "发票整理"
-DEFAULT_GLM_PROFILE_LIMITS = {"ocr": 2, "text": 2, "vision_quality": 2}
+DEFAULT_GLM_PROFILE_LIMITS = {"ocr": 2, "text": 4, "vision_quality": 2}
+# 旧版本把当时的默认值整组写进了设置文件，原样等于它说明用户没有改过，读取时换成新默认值。
+LEGACY_DEFAULT_GLM_PROFILE_LIMITS = {"ocr": 2, "text": 2, "vision_quality": 2}
 DEFAULT_GLM_MODEL_CANDIDATES = {
     "text": [],
     "vision_quality": [],
@@ -240,6 +242,8 @@ class UserSettingsStore:
                         values[key] = _unprotect_text(encoded)
                 except Exception:
                     values[key] = ""
+            if values.get("glm_profile_limits") == LEGACY_DEFAULT_GLM_PROFILE_LIMITS:
+                values["glm_profile_limits"] = dict(DEFAULT_GLM_PROFILE_LIMITS)
             return values
         return {}
 

@@ -5,9 +5,13 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping
 import copy
+import time
 
 from candidate_pipeline import DocumentCandidate, freeze_legacy_value, thaw_legacy_value
 
+
+# 远程识别线程上限。实际并发还受各 GLM 档位自己的限流器约束，遇到 429 会自动降到 1。
+REMOTE_EXTRACTION_MAX_WORKERS = 4
 
 _TERMINAL_STATUSES = frozenset(
     {
@@ -135,6 +139,32 @@ def _safe_failure(candidate: DocumentCandidate, exc: BaseException) -> Extractio
     )
 
 
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000.0, 1)
+
+
+def _route_trace(
+    outcome: ExtractionOutcome,
+    local_ms: float | None,
+    remote_started: float | None,
+    needed_remote: bool,
+) -> dict[str, Any]:
+    """每份文档走本地还是模型、用哪个引擎、各花多少毫秒，写进诊断。"""
+    payload = outcome.payload if isinstance(outcome.payload, Mapping) else {}
+    trace = payload.get("extraction_trace")
+    engine = str(trace.get("engine") or "") if isinstance(trace, Mapping) else ""
+    return {
+        "route": (
+            "remote"
+            if remote_started is not None
+            else ("not_run" if needed_remote else "local")
+        ),
+        "engine": engine,
+        "local_ms": local_ms,
+        "remote_ms": None if remote_started is None else _elapsed_ms(remote_started),
+    }
+
+
 class ExtractionPipeline:
     """Resolve candidates without allowing worker threads to archive or pair files."""
 
@@ -158,13 +188,13 @@ class ExtractionPipeline:
         self._trace_sink = trace_sink
 
     def _worker_count(self) -> int:
-        ceiling = 2
+        ceiling = REMOTE_EXTRACTION_MAX_WORKERS
         if self._verified_ceiling is not None:
             try:
                 ceiling = int(self._verified_ceiling())
             except (TypeError, ValueError, OverflowError):
                 ceiling = 1
-        return max(1, min(self._requested_workers, max(1, ceiling), 2))
+        return max(1, min(self._requested_workers, max(1, ceiling), REMOTE_EXTRACTION_MAX_WORKERS))
 
     @staticmethod
     def _coerce_result(candidate: DocumentCandidate, result: Any) -> ExtractionOutcome:
@@ -260,6 +290,8 @@ class ExtractionPipeline:
         outcomes: dict[int, ExtractionOutcome] = {}
         unresolved: list[tuple[int, DocumentCandidate]] = []
         completed = 0
+        local_ms: dict[int, float] = {}
+        remote_started: dict[int, float] = {}
 
         def record(ordinal: int, outcome: ExtractionOutcome) -> None:
             nonlocal completed
@@ -276,6 +308,12 @@ class ExtractionPipeline:
                             "sequence": outcome.candidate.sequence,
                             "status": outcome.status,
                             "reason_code": outcome.reason_code,
+                            **_route_trace(
+                                outcome,
+                                local_ms.get(ordinal),
+                                remote_started.get(ordinal),
+                                any(item[0] == ordinal for item in unresolved),
+                            ),
                         }
                     )
                 except Exception:
@@ -305,11 +343,14 @@ class ExtractionPipeline:
             if self._stop_requested():
                 record(ordinal, stopped(candidate))
                 continue
+            local_started = time.perf_counter()
             try:
                 local_result = self._local_parser(candidate)
             except Exception as exc:
+                local_ms[ordinal] = _elapsed_ms(local_started)
                 record(ordinal, _url_preflight_failure(candidate, exc))
                 continue
+            local_ms[ordinal] = _elapsed_ms(local_started)
             if isinstance(local_result, RemoteExtractionRequest):
                 unresolved.append((ordinal, local_result.candidate))
             elif isinstance(local_result, ExtractionOutcome) or local_result is not None:
@@ -335,6 +376,7 @@ class ExtractionPipeline:
                 if self._stop_requested():
                     outcome = stopped(candidate)
                 else:
+                    remote_started[ordinal] = time.perf_counter()
                     try:
                         outcome = self._coerce_result(
                             candidate, self._remote_extractor(candidate)
@@ -366,6 +408,7 @@ class ExtractionPipeline:
                         if self._stop_requested():
                             record(item_ordinal, stopped(item_candidate))
                             continue
+                        remote_started[item_ordinal] = time.perf_counter()
                         try:
                             future = executor.submit(self._run_remote, item_candidate)
                         except Exception as exc:
@@ -466,7 +509,7 @@ class SharedRuntimeRemoteExtractor:
             int(getattr(profile, "max_concurrency", 1) or 1)
             for profile in profiles.values()
         ]
-        return max(1, min(2, max(ceilings, default=1)))
+        return max(1, min(REMOTE_EXTRACTION_MAX_WORKERS, max(ceilings, default=1)))
 
     def __call__(self, candidate: DocumentCandidate) -> ExtractionOutcome:
         with self.sidecar_lock:
