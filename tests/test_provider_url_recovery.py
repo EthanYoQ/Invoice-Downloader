@@ -1977,7 +1977,6 @@ class ProviderUrlRecoveryTests(unittest.TestCase):
                 release.set()
                 context.close()
                 browser.close()
-                converter._close_browser_fetch_pool()
         outcome["max_concurrency"] = concurrency["max"]
         return outcome
 
@@ -2043,6 +2042,51 @@ class ProviderUrlRecoveryTests(unittest.TestCase):
         self.assertEqual(family, "chinatax_direct_invoice")
         self.assertEqual(result["status"], "downloaded")
         self.assertEqual(requested, [("dppt.shandong.chinatax.gov.cn", 8443)])
+
+
+    def test_late_private_redirect_of_a_subresource_still_rejects_the_rendered_page(self):
+        page_url = "https://fpkj.vpiaotong.com/tp/invoice"
+        late_url = "https://assets-proof.example/late.json"
+        html = (
+            "<html><body><h1>电子发票</h1><p>发票号码 26110000000000000001 价税合计 100.00</p>"
+            f"<script>fetch('{late_url}').catch(() => null)</script></body></html>"
+        )
+
+        class LateRedirectTransport:
+            def request(self, session, method, target, **kwargs):
+                if target.url == page_url:
+                    return FakePinnedResponse(
+                        page_url,
+                        headers={"Content-Type": "text/html; charset=utf-8"},
+                        content=html.encode("utf-8"),
+                    )
+                time.sleep(1.5)
+                return FakePinnedResponse(
+                    target.url, status_code=302, headers={"Location": "http://intranet.example/x"}
+                )
+
+        policy = PublicUrlPolicy(
+            resolver=lambda host, port: ["10.0.0.5" if host == "intranet.example" else PUBLIC_ADDRESS],
+            peer_getter=lambda response: (PUBLIC_ADDRESS, 443),
+            proxy_endpoint=None,
+        )
+        converter = PDFConverter(
+            staging_dir=tempfile.mkdtemp(),
+            url_policy=policy,
+            pinned_transport=LateRedirectTransport(),
+        )
+        try:
+            results = converter.process_invoice_links(
+                page_url, "发票", "1", return_metadata=True, candidate_info={}
+            )
+        except RuntimeError as exc:
+            if "no production-supported" in str(exc):
+                self.skipTest("no production-supported Chrome or Edge is installed")
+            raise
+
+        [result] = results
+        self.assertEqual((result["status"], result["reason_code"]), ("failed", "URL_POLICY_REJECTED"))
+        self.assertFalse(Path(result["pdf_path"]).exists())
 
 
 if __name__ == "__main__":

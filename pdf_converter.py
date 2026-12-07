@@ -8,7 +8,7 @@ import shutil
 import threading
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from urllib.parse import parse_qs, parse_qsl, quote, urljoin, urlparse
 
 import fitz  # PyMuPDF
@@ -63,7 +63,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 
 URL_RECOVERY_DEADLINE_REASON = "URL_RECOVERY_DEADLINE_EXCEEDED"
 MIN_REQUEST_SECONDS = 0.5
-BROWSER_FETCH_WORKERS = 8
+BROWSER_FETCH_WORKERS = 6
 BROWSER_FETCH_POLL_MS = 5
 
 
@@ -126,7 +126,8 @@ class PDFConverter:
         # time.monotonic() 截止时刻，由子进程按外层预算设置；None 表示不限。
         self.deadline = deadline
         self._budget_exhausted = False
-        self._browser_fetch_pool = None
+        self._browser_fetch_slots = threading.BoundedSemaphore(BROWSER_FETCH_WORKERS)
+        self._browser_inflight = {}
         # 子进程把它并进结果的 timing_ms，真实运行里能分清时间花在请求、退避还是浏览器上。
         self.timing = {"request_count": 0, "request_ms": 0.0, "backoff_ms": 0.0}
         self._timing_lock = threading.Lock()
@@ -173,6 +174,13 @@ class PDFConverter:
         time.sleep(seconds)
         with self._timing_lock:
             self.timing["backoff_ms"] += seconds * 1000.0
+
+    @staticmethod
+    def _mark_deadline_failure(recovery_meta):
+        # 与外层杀进程时的结果同形：status=failed 时原因码原样上传，
+        # 平台候选落成 unresolved，批末重试才会再试一次。
+        recovery_meta["status"] = "failed"
+        recovery_meta["reason_code"] = URL_RECOVERY_DEADLINE_REASON
 
     def _request_timeout(self, cap):
         remaining = self._budget_seconds(cap)
@@ -733,17 +741,16 @@ class PDFConverter:
     def _guard_browser_request(self, route, request):
         page = self._page_from_request(request)
         try:
+            validated = self.url_policy.validate(request.url)
             request_key = self._browser_request_key(request)
             if self._browser_http_session is None:
                 raise PublicUrlPolicyError(
                     request.url, "browser pinned transport session is unavailable"
                 )
-            validated, response, effective_target, browser_redirect = (
-                self._fetch_for_browser(
-                    page, request.url, self._browser_request_snapshot(request)
-                )
-            )
             self._browser_request_contexts[request_key] = validated
+            response, effective_target, browser_redirect = self._fetch_for_browser(
+                page, self._browser_request_snapshot(request), validated
+            )
             self._browser_effective_request_contexts[request_key] = effective_target
             main_navigation = self._browser_is_main_navigation(request, page)
             if browser_redirect is not None:
@@ -788,38 +795,67 @@ class PDFConverter:
                 self._policy_rejection_log(exc, "browser_request")
             )
             logging.warning("%s", exc)
-            route.abort("blockedbyclient")
+            try:
+                route.abort("blockedbyclient")
+            except Exception:
+                pass
             return
 
-    def _browser_validated_fetch(self, url, snapshot):
-        validated = self.url_policy.validate(url)
-        return (validated, *self._browser_pinned_response(snapshot, validated))
-
-    def _fetch_for_browser(self, page, url, snapshot):
-        # 同步 Playwright 的每个路由回调各跑在一个 greenlet 里。地址校验和 HTTP 放到线程池，
-        # 回调用 wait_for_timeout 把控制权让回事件循环，其他子资源的回调就能同时进行。
-        # 每个请求仍先过公网校验、再走 DNS 固定连接，fulfill 仍在回调里完成，安全约束不变。
+    def _fetch_for_browser(self, page, snapshot, validated):
+        # 同步 Playwright 的每个路由回调各跑在一个 greenlet 里。首跳地址校验仍在回调里同步完成；
+        # 之后的 HTTP 和重定向校验放进线程池，回调用 wait_for_timeout 让出事件循环，
+        # 其他子资源的回调就能同时进行。重定向校验因此可能晚于主流程，
+        # 所以产物接受前要先等本页在途请求全部结束（_settle_browser_page）。
         if page is None:
-            return self._browser_validated_fetch(url, snapshot)
-        if self._browser_fetch_pool is None:
-            self._browser_fetch_pool = ThreadPoolExecutor(
-                max_workers=BROWSER_FETCH_WORKERS,
-                thread_name_prefix="browser-fetch",
-            )
-        future = self._browser_fetch_pool.submit(
-            self._browser_validated_fetch, url, snapshot
-        )
-        while not future.done():
-            try:
-                page.wait_for_timeout(BROWSER_FETCH_POLL_MS)
-            except Exception:
-                break
-        return future.result()
+            return self._browser_pinned_response(snapshot, validated)
+        future = self._submit_browser_fetch(snapshot, validated)
+        page_key = id(page)
+        self._browser_inflight[page_key] = self._browser_inflight.get(page_key, 0) + 1
+        try:
+            while not future.done():
+                try:
+                    page.wait_for_timeout(BROWSER_FETCH_POLL_MS)
+                except Exception:
+                    future.cancel()
+                    raise PublicUrlPolicyError(
+                        validated.url, "browser page closed before the request finished"
+                    )
+            return future.result()
+        finally:
+            self._browser_inflight[page_key] -= 1
 
-    def _close_browser_fetch_pool(self):
-        pool, self._browser_fetch_pool = self._browser_fetch_pool, None
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
+    def _settle_browser_page(self, page):
+        while self._browser_inflight.get(id(page), 0) > 0:
+            if self._deadline_reached():
+                self._mark_browser_page_compromised(
+                    page,
+                    PublicUrlPolicyError(
+                        self._browser_page_url(page),
+                        "browser request still in flight when the page was accepted",
+                    ),
+                )
+                break
+            page.wait_for_timeout(BROWSER_FETCH_POLL_MS)
+
+    def _ensure_browser_page_accepted(self, page):
+        self._settle_browser_page(page)
+        self._ensure_browser_page_secure(page)
+
+    def _submit_browser_fetch(self, snapshot, validated):
+        # 守护线程：挂起的子资源请求不会拖住子进程退出，结果文件写完进程就能结束。
+        future = Future()
+
+        def run():
+            with self._browser_fetch_slots:
+                if not future.set_running_or_notify_cancel():
+                    return
+                try:
+                    future.set_result(self._browser_pinned_response(snapshot, validated))
+                except BaseException as exc:
+                    future.set_exception(exc)
+
+        threading.Thread(target=run, name="browser-fetch", daemon=True).start()
+        return future
 
     @staticmethod
     def _browser_request_key(request):
@@ -1963,7 +1999,7 @@ class PDFConverter:
                                             "content_type": response_item["content_type"],
                                         }
                                     )
-                            self._ensure_browser_page_secure(page)
+                            self._ensure_browser_page_accepted(page)
                             selected_artifact, _ = self._select_baiwang_recovery_result(artifacts, expected_fields)
                             if selected_artifact:
                                 break
@@ -1983,7 +2019,6 @@ class PDFConverter:
                                 page.close()
                 finally:
                     browser.close()
-                    self._close_browser_fetch_pool()
 
         selected_artifact, select_reason = self._select_baiwang_recovery_result(artifacts, expected_fields)
         recovery_meta["timing_ms"] = {"total_ms": self._elapsed_ms(recovery_started_at)}
@@ -2025,7 +2060,7 @@ class PDFConverter:
         elif select_reason == "no_valid_pdf":
             recovery_meta["reason_code"] = "BAIWANG_NO_VALID_PDF_RECOVERED"
         if self._deadline_reached():
-            recovery_meta["reason_code"] = URL_RECOVERY_DEADLINE_REASON
+            self._mark_deadline_failure(recovery_meta)
         return recovery_meta
 
     def _recover_direct_invoice_group(self, candidate_urls, subject, email_id, email_staging_path, candidate_info):
@@ -2144,12 +2179,10 @@ class PDFConverter:
                 }
                 for artifact in artifacts
             ]
-            recovery_meta["reason_code"] = (
-                URL_RECOVERY_DEADLINE_REASON
-                if self._deadline_reached()
-                else f"DIRECT_INVOICE_{select_reason.upper()}"
-            )
+            recovery_meta["reason_code"] = f"DIRECT_INVOICE_{select_reason.upper()}"
             recovery_meta["failure_stage"] = "provider_recovery"
+            if self._deadline_reached():
+                self._mark_deadline_failure(recovery_meta)
             return recovery_meta
 
         seen_urls = set()
@@ -2263,7 +2296,7 @@ class PDFConverter:
                                             "content_type": response_item["content_type"],
                                         }
                                     )
-                            self._ensure_browser_page_secure(page)
+                            self._ensure_browser_page_accepted(page)
                             selected_artifact, _ = self._select_direct_invoice_recovery_result(artifacts, expected_fields)
                             if selected_artifact:
                                 break
@@ -2283,7 +2316,6 @@ class PDFConverter:
                                 page.close()
                 finally:
                     browser.close()
-                    self._close_browser_fetch_pool()
 
         selected_artifact, select_reason = self._select_direct_invoice_recovery_result(artifacts, expected_fields)
         recovery_meta["timing_ms"] = {"total_ms": self._elapsed_ms(recovery_started_at)}
@@ -2325,12 +2357,10 @@ class PDFConverter:
             "xml_only_no_pdf": "DIRECT_INVOICE_XML_ONLY_NO_PDF",
             "no_valid_pdf": "DIRECT_INVOICE_NO_VALID_PDF_RECOVERED",
         }
-        recovery_meta["reason_code"] = (
-            URL_RECOVERY_DEADLINE_REASON
-            if self._deadline_reached()
-            else reason_map.get(select_reason, "DIRECT_INVOICE_PROVIDER_RECOVERY_FAILED")
-        )
+        recovery_meta["reason_code"] = reason_map.get(select_reason, "DIRECT_INVOICE_PROVIDER_RECOVERY_FAILED")
         recovery_meta["failure_stage"] = "provider_recovery"
+        if self._deadline_reached():
+            self._mark_deadline_failure(recovery_meta)
         return recovery_meta
 
     def process_invoice_links(self, text_content, subject, email_id, return_metadata=False, candidate_info=None):
@@ -2457,9 +2487,9 @@ class PDFConverter:
                         continue
 
                     logging.info("Generating PDF from webpage...")
-                    self._ensure_browser_page_secure(page)
+                    self._ensure_browser_page_accepted(page)
                     page.pdf(path=pdf_path, format="A4", print_background=True)
-                    self._ensure_browser_page_secure(page)
+                    self._ensure_browser_page_accepted(page)
                     if os.path.exists(pdf_path) and os.path.getsize(pdf_path) > 1024:
                         link_meta.update({"status": "downloaded", "download_mode": "page_pdf"})
                         _append_link_result()
@@ -2525,7 +2555,6 @@ class PDFConverter:
                         page.close()
 
             browser.close()
-            self._close_browser_fetch_pool()
 
         if return_metadata:
             return downloaded_items

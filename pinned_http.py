@@ -83,7 +83,7 @@ class PinnedResponseTooLargeError(PinnedHttpError):
 class PinnedHttpTransport:
     DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
     # 与浏览器子资源并发取回的线程数一致，并发请求复用长连接，不必每次重新握手。
-    MAX_CONNECTIONS_PER_HOST = 8
+    MAX_CONNECTIONS_PER_HOST = 6
     READ_CHUNK_BYTES = 64 * 1024
     RETRYABLE_TRANSPORT_ERRORS = (
         urllib3.exceptions.HTTPError,
