@@ -2906,18 +2906,19 @@ class InvoiceAppAPI:
                     close_glm_runtime=False,
                 )
 
+        url_recovery = TriagedUrlRecovery(
+            BoundedUrlRecoveryClient(
+                staging_dir=self._active_staging_path(), timeout_ms=30000
+            ),
+            staging_dir=self._active_staging_path(),
+        )
         preflight = CandidatePreflight(
             api=self,
             extractor=_extractor,
             working_history=working_history,
             sidecar=sidecar,
             sidecar_lock=sidecar_lock,
-            converter_factory=lambda: TriagedUrlRecovery(
-                BoundedUrlRecoveryClient(
-                    staging_dir=self._active_staging_path(), timeout_ms=30000
-                ),
-                staging_dir=self._active_staging_path(),
-            ),
+            converter_factory=lambda: url_recovery,
             url_trace_sink=lambda document_id, payload: trace_store.set_fields(
                 document_id, url_triage=payload
             ),

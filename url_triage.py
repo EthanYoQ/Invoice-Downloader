@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from url_classifier import DIRECT_FILE, NOISE, PLATFORM, classify_url, url_hostn
 
 
 PROBE_TIMEOUT_SECONDS = 6.0
+PROBE_TOTAL_SECONDS = 15.0
 PROBE_MAX_REDIRECTS = 6
 PROBE_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -76,13 +78,19 @@ class TriagedUrlRecovery:
     def __init__(self, browser_client, *, staging_dir, converter_factory=None, now=time.perf_counter):
         self._browser_client = browser_client
         self._staging_dir = Path(staging_dir).resolve()
-        self._converter_factory = converter_factory or self._default_converter
+        self._converter_factory = converter_factory or self._shared_converter
         self._now = now
+        self._converter_lock = threading.Lock()
+        self._converter = None
 
-    def _default_converter(self):
-        from pdf_converter import PDFConverter
+    def _shared_converter(self):
+        # 整个运行共用一份：公共 DNS 校验缓存和连接池跨探测复用（冷解析实测约 1.4 秒）。
+        with self._converter_lock:
+            if self._converter is None:
+                from pdf_converter import PDFConverter
 
-        return PDFConverter(staging_dir=str(self._staging_dir))
+                self._converter = PDFConverter(staging_dir=str(self._staging_dir))
+            return self._converter
 
     def process_invoice_links(
         self,
@@ -172,6 +180,8 @@ class TriagedUrlRecovery:
         if hop["kind"]:
             triage["route"] = "http_probe_file"
             return self._store_file(converter, hop, source_url, email_id)
+        if not 200 <= int(hop.get("status_code") or 0) < 300:
+            return self._skipped(source_url, "URL_TRIAGE_HTTP_ERROR")
         return self._skipped(source_url, "URL_TRIAGE_NOT_INVOICE_TARGET")
 
     def _follow(self, converter, url):
@@ -179,9 +189,12 @@ class TriagedUrlRecovery:
 
         policy = converter.url_policy
         transport = converter.pinned_transport
+        deadline = self._now() + PROBE_TOTAL_SECONDS
         target = policy.validate(url)
         with requests.Session() as session:
             for redirect_count in range(PROBE_MAX_REDIRECTS + 1):
+                if self._now() > deadline:
+                    raise TimeoutError("probe deadline exceeded")
                 verdict = classify_url(target.url)
                 if redirect_count and verdict.host_class in (PLATFORM, NOISE):
                     return {"url": verdict.target_url, "host_class": verdict.host_class, "kind": ""}

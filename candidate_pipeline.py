@@ -569,9 +569,20 @@ class CandidatePreflight:
 
         action = str(legacy.get("candidate_action") or "")
         if action == "retain_only":
-            return self.terminal(
-                candidate, legacy.get("prefilter_reason_code") or "P0_B_RETENTION"
-            )
+            reason_code = legacy.get("prefilter_reason_code") or "P0_B_RETENTION"
+            if candidate.identity.source_kind == "url":
+                self._trace_url(
+                    candidate,
+                    {
+                        "host_class": legacy.get("url_host_class", ""),
+                        "rule": legacy.get("url_triage_rule", ""),
+                        "route": "prefilter_retained",
+                        "verdict": "retained",
+                        "reason_code": reason_code,
+                        "elapsed_ms": 0.0,
+                    },
+                )
+            return self.terminal(candidate, reason_code)
         if action == "manual_review":
             return self.terminal(
                 candidate,
