@@ -1432,6 +1432,8 @@ class PDFConverter:
             target_url = str(invoice_info.get(key) or "").strip()
             if not target_url:
                 continue
+            if key == "ofdDownloadUrl" and any(item.get("kind") == "pdf" for item in artifacts):
+                continue
             direct_artifacts, direct_logs = self._probe_direct_invoice_artifact(
                 session,
                 target_url,
@@ -1972,6 +1974,8 @@ class PDFConverter:
                     )
                     artifacts.extend(nuonuo_artifacts)
                     network_logs.extend(nuonuo_logs)
+                    if nuonuo_artifacts:
+                        continue
                 direct_artifacts, direct_logs = (
                     self._probe_direct_invoice_artifact_with_retry(
                         session, url, artifact_prefix

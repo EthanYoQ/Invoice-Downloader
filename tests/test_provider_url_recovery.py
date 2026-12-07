@@ -1818,5 +1818,50 @@ class ProviderUrlRecoveryTests(unittest.TestCase):
         self.assertTrue(result["pdf_path"].endswith(".pdf"))
 
 
+    def test_nuonuo_api_success_downloads_without_reprobing_shortlink_or_waiting(self):
+        requested = []
+
+        class OfdNuonuoSession(FakeSession):
+            def get(self, url, **kwargs):
+                requested.append(("GET", url.split("?")[0]))
+                if url.endswith(".ofd"):
+                    return FakeResponse(url, b"PKofd", {"Content-Type": "application/ofd"})
+                return super().get(url, **kwargs)
+
+            def post(self, url, data=None, headers=None, **kwargs):
+                requested.append(("POST", url))
+                response = super().post(url, data=data, headers=headers, **kwargs)
+                body = json.loads(response.text)
+                body["data"]["invoiceSimpleVo"]["ofdDownloadUrl"] = "https://inv.jss.com.cn/nuonuo.ofd"
+                return FakeResponse(url, json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"})
+
+        class OfdNuonuoRequests:
+            @staticmethod
+            def Session():
+                return OfdNuonuoSession()
+
+        shortlink = "https://nnfp.jss.com.cn/71ykyWlR=C-18aNx"
+        converter = PDFConverter(
+            staging_dir=tempfile.mkdtemp(),
+            url_policy=public_test_policy(),
+            pinned_transport=SessionFakePinnedTransport(),
+        )
+        with mock.patch.object(pdf_converter, "requests", OfdNuonuoRequests), mock.patch(
+            "time.sleep", side_effect=AssertionError("successful recovery must not back off")
+        ):
+            result = converter.process_invoice_links(
+                shortlink,
+                "发票",
+                "7048",
+                return_metadata=True,
+                candidate_info={"provider_family": "nuonuo_scan_invoice", "source_url": shortlink},
+            )[0]
+
+        self.assertEqual(result["status"], "downloaded")
+        self.assertTrue(result["pdf_path"].endswith(".pdf"))
+        self.assertEqual(requested.count(("GET", shortlink)), 1)
+        self.assertNotIn(("GET", "https://inv.jss.com.cn/nuonuo.ofd"), requested)
+
+
 if __name__ == "__main__":
     unittest.main()
