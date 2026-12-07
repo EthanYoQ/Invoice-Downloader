@@ -520,3 +520,56 @@ def test_links_retained_at_the_entry_gate_still_leave_a_triage_trace(tmp_path):
         "reason_code": "B_URL_NOISE_HOST_RETAINED",
         "elapsed_ms": 0.0,
     }
+
+
+def test_worker_timing_breakdown_survives_into_the_persisted_url_trace(tmp_path):
+    from url_trace_sanitizer import sanitize_url_trace_record
+
+    timing = {"request_count": 5, "request_ms": 1500.0, "backoff_ms": 0.0, "worker_wall_ms": 2600.0}
+    browser = RecordingBrowser(
+        {"status": "downloaded", "pdf_path": str(tmp_path / "a.pdf"), "timing_ms": timing}
+    )
+    recovery, _transport, _browser = _recovery(tmp_path, browser=browser)
+
+    result = _run(recovery, "https://fpkj.vpiaotong.com/tp/abc")
+    persisted = sanitize_url_trace_record(
+        {"document_id": "d", "source_path": "https://fpkj.vpiaotong.com/tp/abc", "url_triage": result["url_triage"]}
+    )
+
+    assert persisted["url_triage"]["timing"] == timing
+
+
+def test_provider_recovery_that_runs_out_of_budget_stays_eligible_for_the_batch_retry(tmp_path):
+    import time
+
+    from app_api import PROVIDER_URL_RETRY_REASON_CODES
+
+    class HangingTransport:
+        def request(self, _session, _method, _target, **kwargs):
+            time.sleep(kwargs["timeout"])
+            raise OSError("connect timed out")
+
+    url = "https://eicore-invoice-25.s3.cn-north-1.jdcloud-oss.com/digital-invoice/a.pdf"
+    converter = PDFConverter(
+        staging_dir=str(tmp_path),
+        url_policy=_policy(),
+        pinned_transport=HangingTransport(),
+        deadline=time.monotonic() + 1.0,
+    )
+    [candidate] = CandidatePipeline().collect(
+        [
+            {
+                "filepath": url,
+                "source_url": url,
+                "email_id": "mail-1",
+                "is_url": True,
+                "provider_family": "jdcloud_direct_invoice",
+            }
+        ]
+    )
+
+    outcome = _preflight(converter)(candidate)
+
+    assert outcome.status == "unresolved"
+    assert outcome.reason_code == "URL_RECOVERY_DEADLINE_EXCEEDED"
+    assert outcome.reason_code in PROVIDER_URL_RETRY_REASON_CODES
