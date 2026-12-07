@@ -71,8 +71,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 const k = (s) => `<span class="k">${s.replace(/\//g, "/<wbr>")}</span>`;
 const SPIN = ic("progress_activity", "spin");
 const D = (y, m, d) => new Date(y, m, d);
-const now = new Date();
-const TODAY = D(now.getFullYear(), now.getMonth(), now.getDate());
+const today = () => { const n = new Date(); return D(n.getFullYear(), n.getMonth(), n.getDate()); };
 const addDays = (d, n) => D(d.getFullYear(), d.getMonth(), d.getDate() + n);
 const p2 = (n) => String(n).padStart(2, "0");
 const fmt = (d) => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
@@ -88,7 +87,7 @@ function parseDate(s) {
 const PRESETS = [["last_30_days", "近 30 天"], ["month", "本月"], ["last_month", "上月"], ["quarter", "本季度"], ["last_quarter", "上季度"], ["year", "今年"], ["custom", "自定义"]];
 
 function presetRange(p) {
-    const t = TODAY, y = t.getFullYear(), m = t.getMonth();
+    const t = today(), y = t.getFullYear(), m = t.getMonth();
     let s = t, e = t;
     if (p === "last_30_days") s = addDays(t, -29);
     else if (p === "month") s = D(y, m, 1);
@@ -109,7 +108,7 @@ function storedRange(runSettings, locked) {
 
 const DEFAULT_RUN_SETTINGS = {
     date_from: fmt(presetRange("last_30_days").start),
-    date_to: fmt(TODAY),
+    date_to: fmt(today()),
     quick_range: "last_30_days",
 };
 
@@ -287,6 +286,9 @@ const MAIL_CODE = { empty: "empty", auth_failed: "auth", timeout: "timeout", cer
 const MODEL_CODE = { format: "format", unauthorized: "auth", quota: "quota", rate_limited: "rate", timeout: "timeout", connection: "net", http_error: "http", unknown: "unknown" };
 
 let S, lastSig = "", dlgOpener = null, saveTimer = null, savedSig = "", progTimer = null, resTimer = null, autostartTimer = null;
+/* 保存逐个发出：后端每次调用各开线程，并发的写入会乱序落盘 */
+let saveChain = Promise.resolve();
+function enqueueSave(job) { const p = saveChain.then(job); saveChain = p.catch(() => {}); return p; }
 
 function fresh() {
     return {
@@ -297,7 +299,7 @@ function fresh() {
         company: { name: "", probe: "", st: "idle" },
         save: { dir: "", st: "idle", err: false },
         remember: true, range: presetRange("last_30_days"), run: { st: "idle" }, liveTab: "list",
-        runContext: {}, starting: false, exporting: false, toast: null, lastRun: null, winBusy: false,
+        runContext: {}, starting: false, clearing: false, exporting: false, toast: null, lastRun: null, winBusy: false,
     };
 }
 
@@ -404,7 +406,7 @@ function railHTML() {
         const tip = st === "saved" ? (s.id === "mail" ? addr() : txt) : txt;
         const inner = `${ic(s.icon)}<span class="rr-t"><b>${s.name}</b><small data-key="${st}-${esc(txt)}">${ic(ico, st === "testing" ? "spin" : "")}<span class="v" title="${esc(tip)}">${esc(txt)}</span></small></span>`;
         h += `<div class="${cls}" data-key="rr-${s.id}">` + (home
-            ? `<div class="rr-main">${inner}</div>${on ? "" : `<button class="rr-edit" data-act="edit" data-step="${s.id}" ${busy() || fixed ? "disabled" : ""} ${fixed ? 'title="本次已固定"' : ""}>${["ok", "saved", "testing"].includes(st) ? "修改" : "补上"}</button>`}`
+            ? `<div class="rr-main">${inner}</div>${on ? "" : `<button class="rr-edit" data-act="edit" data-step="${s.id}" ${busy() || S.starting || fixed || st === "testing" ? "disabled" : ""} ${fixed ? 'title="本次已固定"' : ""}>${["ok", "saved", "testing"].includes(st) ? "修改" : "补上"}</button>`}`
             : `<button class="rr-main" data-act="openStep" data-step="${s.id}" ${lockedRow ? "disabled" : ""}>${inner}</button>`) + `</div>`;
     });
     if (home) {
@@ -412,8 +414,8 @@ function railHTML() {
         h += `<div class="rail-tools"><button data-act="recheck" ${canRecheck ? "" : "disabled"}>${ic("sync")}重新检查</button></div>`;
         h += `<div class="rail-foot"><div class="sw-row"><span>记住配置</span><button class="sw" role="switch" aria-checked="${S.remember}" aria-label="记住配置" title="关闭后不保存授权码和 Key" data-act="remember"></button></div>`
             + (S.confirmClear
-                ? `<div class="confirm" data-key="confirm"><span>四项都要重填</span><button class="linkbtn is-danger" data-act="clearYes">确定清除</button><button class="linkbtn" data-act="clearNo">取消</button></div>`
-                : `<div class="confirm" data-key="ask"><button class="linkbtn" data-act="clearAsk" ${busy() ? "disabled" : ""}>清除配置</button></div>`) + `</div>`;
+                ? `<div class="confirm" data-key="confirm"><span>四项都要重填</span><button class="linkbtn is-danger" data-act="clearYes" ${S.starting ? "disabled" : ""}>确定清除</button><button class="linkbtn" data-act="clearNo">取消</button></div>`
+                : `<div class="confirm" data-key="ask"><button class="linkbtn" data-act="clearAsk" ${busy() || S.starting ? "disabled" : ""}>清除配置</button></div>`) + `</div>`;
     }
     return h;
 }
@@ -529,10 +531,12 @@ function coHint() {
     if (["科技", "公司", "有限公司", "集团", "贸易"].includes(n)) return "太常见，会混进别家的票";
     return "";
 }
+/* 与后端 company_rules.classify_purchaser_relation 保持一致 */
+const UNKNOWN_BUYERS = ["", "未知", "未知抬头", "未知购买方", "暂无抬头", "暂无购买方", "unknown", "unknownbuyer", "unknownpurchaser"];
 function classify(buyer, name) {
-    const b = buyer.trim();
-    if (!b || b === "个人") return "u";
-    return name && b.includes(name) ? "y" : "n";
+    const b = buyer.trim().toLowerCase();
+    if (UNKNOWN_BUYERS.includes(b)) return "u";
+    return b.includes(name.toLowerCase()) ? "y" : "n";
 }
 const DEST = {
     y: `${ic("check_circle")}本公司`,
@@ -594,7 +598,7 @@ const GUIDES = {
       <li>${ic("check")}<b>不带括号和地区名</b></li>
       <li>${ic("check")}<b>不填“科技”这类常见词</b></li>
     </ul>
-    ${fold("了解规则", `<ul class="fold-list"><li class="fold">购买方含公司名：按类别归档</li><li class="fold">不含：进“非目标公司发票”</li><li class="fold">读不出或写“个人”：进“待人工复核”</li><li class="fold">有多个抬头：填它们共有的那段</li></ul>`)}`;
+    ${fold("了解规则", `<ul class="fold-list"><li class="fold">购买方含公司名：按类别归档</li><li class="fold">不含：进“非目标公司发票”</li><li class="fold">读不出：进“待人工复核”</li><li class="fold">有多个抬头：填它们共有的那段</li></ul>`)}`;
     },
     save() {
         const dir = S.save.dir, root = dir ? dir.split(/[\\/]/).filter(Boolean).pop() : "你选的文件夹";
@@ -609,7 +613,7 @@ const GUIDES = {
 
 /* 日常首页 */
 function calHTML() {
-    const R = S.range, wd = ["一", "二", "三", "四", "五", "六", "日"], fixed = locked();
+    const R = S.range, wd = ["一", "二", "三", "四", "五", "六", "日"], fixed = locked(), now = today();
     const right = D(R.view.getFullYear(), R.view.getMonth() + 1, 1);
     const inView = (d) => (d.getFullYear() === R.view.getFullYear() && d.getMonth() === R.view.getMonth()) || (d.getFullYear() === right.getFullYear() && d.getMonth() === right.getMonth());
     const anchor = inView(R.end) ? R.end : inView(R.start) ? R.start : R.view;
@@ -619,17 +623,17 @@ function calHTML() {
         for (let d = 1; d <= n; d++) {
             const dt = D(y, m, d), t = +dt, c = [];
             if (t === +R.start) c.push("is-s"); if (t === +R.end) c.push("is-e");
-            if (t > +R.start && t < +R.end) c.push("is-in"); if (t === +TODAY) c.push("is-today");
-            g += `<button class="${c.join(" ")}" data-act="day" data-d="${fmt(dt)}" tabindex="${t === +anchor ? 0 : -1}" ${dt > TODAY || fixed ? "disabled" : ""} aria-label="${cn(dt)}">${d}</button>`;
+            if (t > +R.start && t < +R.end) c.push("is-in"); if (t === +now) c.push("is-today");
+            g += `<button class="${c.join(" ")}" data-act="day" data-d="${fmt(dt)}" tabindex="${t === +anchor ? 0 : -1}" ${dt > now || fixed ? "disabled" : ""} aria-label="${cn(dt)}">${d}</button>`;
         }
         return `<div class="cal-m"><div class="cal-t">${y} 年 ${m + 1} 月</div><div class="cal-g">${g}${"<i></i>".repeat(42 - lead - n)}</div></div>`;
     };
-    const atEnd = right.getFullYear() === TODAY.getFullYear() && right.getMonth() === TODAY.getMonth();
+    const atEnd = right.getFullYear() === now.getFullYear() && right.getMonth() === now.getMonth();
     return `<div class="cal"><button class="cal-nav p" data-act="calNav" data-v="-1" aria-label="上个月">${ic("chevron_left")}</button><button class="cal-nav n" data-act="calNav" data-v="1" aria-label="下个月" ${atEnd ? "disabled" : ""}>${ic("chevron_right")}</button>${month(R.view)}${month(right)}</div>`;
 }
 function rangeHTML() {
     const R = S.range, bad = R.start > R.end, n = dayCount(R.start, R.end), fixed = locked();
-    const canExt = !fixed && ["last_month", "last_quarter"].includes(R.preset) && addDays(R.end, 5) <= TODAY;
+    const canExt = !fixed && ["last_month", "last_quarter"].includes(R.preset) && addDays(R.end, 5) <= today();
     return `<div class="chips" role="group" aria-label="快捷范围">${PRESETS.map(([id, t]) => `<button class="chip" data-act="preset" data-v="${id}" aria-pressed="${R.preset === id}" ${fixed ? "disabled" : ""}>${t}</button>`).join("")}</div>
   <div class="range">${calHTML()}
     <div class="range-side">
@@ -641,7 +645,7 @@ function rangeHTML() {
     </div></div>`;
 }
 function startHTML() {
-    const R = S.range, bad = R.start > R.end, bl = blockers(), off = bad || bl.length > 0 || checking() || S.starting;
+    const R = S.range, bad = R.start > R.end, bl = blockers(), off = bad || bl.length > 0 || checking() || S.starting || S.clearing;
     const why = bl.length ? `先补上${bl.map((s) => s.name).join("、")}` : bad ? "先改对时间范围" : "";
     return `<div class="startbar"><div class="t"><b>${fmt(R.start)} 至 ${fmt(R.end)}</b>
     ${why ? `<small class="why">${why}</small>` : `<small title="${esc(S.save.dir)}">${esc(addr())} · ${esc(S.save.dir)}</small>`}</div>
@@ -669,8 +673,8 @@ function elapsed(sec) {
     return h ? `${h}:${p2(m)}:${p2(s)}` : `${p2(m)}:${p2(s)}`;
 }
 function lockline(extra = "") {
-    const R = S.range;
-    return `<div class="lockline"><span>${ic("date_range")}${fmt(R.start)} 至 ${fmt(R.end)}</span><span>共 ${dayCount(R.start, R.end)} 天</span><span>${ic("mail")}${esc(addr())}</span>${extra}</div>`;
+    const R = S.run.sub;
+    return `<div class="lockline"><span>${ic("date_range")}${fmt(R.start)} 至 ${fmt(R.end)}</span><span>共 ${dayCount(R.start, R.end)} 天</span><span>${ic("mail")}${esc(R.email)}</span>${extra}</div>`;
 }
 function runHTML() {
     return `<div class="home" data-key="run"><div class="home-in">
@@ -757,6 +761,8 @@ function endHTML() {
     const openBtn = (pri) => `<button class="btn ${pri ? "btn--pri" : ""}" data-act="openDir" data-path="${esc(t.output)}" ${t.output ? "" : "disabled"}>${ic("folder_open")}打开输出文件夹</button>`;
     const again = (pri) => `<button class="btn ${pri ? "btn--pri" : ""}" data-act="newBatch">${ic("restart_alt")}重新拉取</button>`;
     const took = `<span>${ic("timer")}用时 ${elapsed(p.elapsed_seconds)}</span>`;
+    const resNote = `<div class="notice is-err" data-key="res-err">${ic("error")}<span class="t"><b>结果没读出来</b></span>${fold("详细信息", `<p class="fold">${esc(r.resErr)}</p>`)}</div>`;
+    const retry = (pri) => `<button class="btn ${pri ? "btn--pri" : ""}" data-act="retryResults" ${r.resPromise ? 'disabled aria-busy="true"' : ""}>${r.resPromise ? SPIN : ic("refresh")}重新读取</button>`;
     if (st !== "done") {
         const E = {
             stopped: { h1: "已停止", kind: "is-warn", icon: "info", line: "没处理完的需重新拉取" },
@@ -766,8 +772,12 @@ function endHTML() {
         const dl = num(((r.stages || {}).download || {}).done);
         return `<div class="home" data-key="end-${st}"><div class="home-in"><div class="home-head"><div><h1>${esc(E.h1)}</h1>${lockline(took)}</div></div>
       <div class="notice ${E.kind}">${ic(E.icon)}<span class="t"><b>${E.line}</b></span>${E.raw ? fold("详细信息", `<p class="fold">${esc(E.raw)}</p>`) : ""}</div>
-      <div class="totals"><div><b>${num(stats.emails)}</b><small>封已扫描</small></div><div><b>${dl}</b><small>封已下载</small></div><div><b>${t.archived + t.nonTarget}</b><small>张已归档</small></div><div><b>${num(stats.errors)}</b><small>条异常</small></div></div>
-      <div class="acts">${st === "quota" ? `<button class="btn btn--pri" data-act="edit" data-step="model">${ic("key")}更换 API Key</button>${pricing("去充值")}${again(false)}` : again(true)}${openBtn(false)}</div></div></div>`;
+      ${r.resErr ? resNote : `<div class="totals"><div><b>${num(stats.emails)}</b><small>封已扫描</small></div><div><b>${dl}</b><small>封已下载</small></div><div><b>${t.archived + t.nonTarget}</b><small>张已归档</small></div><div><b>${num(stats.errors)}</b><small>条异常</small></div></div>`}
+      <div class="acts">${r.resErr ? retry(false) : ""}${st === "quota" ? `<button class="btn btn--pri" data-act="edit" data-step="model" ${S.model.st === "testing" ? "disabled" : ""}>${ic("key")}更换 API Key</button>${pricing("去充值")}${again(false)}` : again(true)}${openBtn(false)}</div></div></div>`;
+    }
+    if (r.resErr) {
+        return `<div class="home" data-key="end-done-err"><div class="home-in"><div class="home-head"><div><h1>拉取完成</h1>${lockline(took)}</div></div>
+      ${resNote}<div class="acts">${retry(true)}${openBtn(false)}${again(false)}</div></div></div>`;
     }
     const max = Math.max(1, ...t.cats.map((c) => c[1]), t.nonTarget);
     const items = t.manualItems, extra = (n) => Math.max(0, t.manual - n);
@@ -838,13 +848,13 @@ function render() {
 
 /* 自动保存：编辑未提交时不落盘，内容没变也不重复写 */
 function queueSave() {
-    if (S.boot !== "ready" || S.editing) return;
+    if (S.boot !== "ready" || S.editing || S.clearing) return;
     const sig = persistSig();
     if (sig === savedSig) return;
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
+    saveTimer = setTimeout(() => enqueueSave(async () => {
         const target = persistSig();
-        if (S.editing || target === savedSig) return;
+        if (S.boot !== "ready" || S.editing || S.clearing || target === savedSig) return;
         try {
             const result = await persistUserSettings(settingsOf(), runSettingsOf(), S.runContext);
             if (result && result.success === false) throw new Error(result.message || "");
@@ -853,7 +863,7 @@ function queueSave() {
             report("配置没保存上", error);
             render();
         }
-    }, 400);
+    }), 400);
 }
 
 /* 测试 */
@@ -906,8 +916,10 @@ function pollResults() {
         run.resPromise = (async () => {
             try {
                 run.results = await callApi("get_results");
+                run.resErr = null;
             } catch (error) {
-                report("读取结果失败", error);
+                run.resErr = error && error.message ? error.message : String(error);
+                if (run.st === "running" || run.st === "stopping") report("读取结果失败", error);
                 render();
             } finally {
                 run.resPromise = null;
@@ -938,15 +950,18 @@ async function pollProgress() {
         await run.resPromise;
         await pollResults();
         run.st = endStateOf(p);
-        if (S.run.st === "done") { const t = tally(S.run.results); S.lastRun = { at: TODAY, count: t.archived, output: t.output }; }
-        render();
+        finishRun(run);
         return;
     }
     if (p.stop_requested && S.run.st === "running") { S.run.st = "stopping"; render(); return; }
     patchRun();
 }
-function enterRun(prog) {
-    S.run = { st: prog && prog.stop_requested ? "stopping" : "running", prog: prog || {}, results: null, seen: new Set() };
+function finishRun(run) {
+    if (run.st === "done" && !run.resErr) { const t = tally(run.results); S.lastRun = { at: today(), count: t.archived, output: t.output }; }
+    render();
+}
+function enterRun(prog, sub) {
+    S.run = { st: prog && prog.stop_requested ? "stopping" : "running", prog: prog || {}, results: null, seen: new Set(), sub: sub || { start: S.range.start, end: S.range.end, email: addr() } };
     S.editing = false; S.firstLanding = false; S.liveTab = "list";
     render();
     stopPolling();
@@ -956,17 +971,18 @@ function enterRun(prog) {
     pollResults();
 }
 async function startRun() {
-    if (S.starting || busy()) return;
+    if (S.starting || S.clearing || busy()) return;
     const bl = blockers();
     if (bl.length || S.range.start > S.range.end) { report(bl.length ? `先补上${bl.map((s) => s.name).join("、")}` : "先改对时间范围"); render(); return; }
+    const settings = settingsOf(), runSettings = runSettingsOf(), sig = persistSig(), sub = { start: S.range.start, end: S.range.end, email: settings.email };
     S.starting = true; render();
     try {
-        await persistUserSettings(settingsOf(), runSettingsOf(), S.runContext);
-        savedSig = persistSig();
-        const result = await callApi("start_processing", "", S.save.dir, fmt(S.range.start), fmt(S.range.end), addr(), S.mail.code.trim(), S.model.key.trim(), S.company.name.trim());
+        const saved = await enqueueSave(() => persistUserSettings(settings, runSettings, S.runContext));
+        if (!saved || saved.success !== false) savedSig = sig;
+        const result = await callApi("start_processing", "", settings.save_path, runSettings.date_from, runSettings.date_to, settings.email, settings.auth_code, settings.api_key, settings.company);
         if (!result || !result.success) throw new Error((result && result.message) || "");
         S.starting = false;
-        enterRun(null);
+        enterRun(null, sub);
     } catch (error) {
         S.starting = false;
         report("没能开始拉取", error);
@@ -1032,10 +1048,16 @@ const ACTS = {
     remember() { S.remember = !S.remember; },
     clearAsk() { S.confirmClear = true; }, clearNo() { S.confirmClear = false; },
     async clearYes() {
+        if (S.clearing) return false;
+        S.clearing = true;
+        clearTimeout(saveTimer);
+        render();
+        await saveChain;
         try {
             const result = await callApi("clear_user_settings");
             if (result && result.success === false) throw new Error(result.message || "");
         } catch (error) {
+            S.clearing = false;
             S.confirmClear = false;
             report("没能清除配置", error);
             render();
@@ -1079,6 +1101,12 @@ const ACTS = {
         return false;
     },
     liveTab(el) { S.liveTab = el.dataset.v; },
+    async retryResults() {
+        const run = S.run, pending = pollResults();
+        render();
+        await pending;
+        if (S.run === run) finishRun(run);
+    },
     newBatch() { stopPolling(); S.run = { st: "idle" }; },
     openDir(el) { const path = el.dataset.path; if (path) folderAction(() => callApi("open_folder", path), "没能打开文件夹"); return false; },
     openManual() { folderAction(() => callApi("open_manual_check_folder"), "没能打开文件夹"); return false; },
@@ -1127,7 +1155,7 @@ document.addEventListener("change", (e) => {
     if (!which || locked()) return;
     let d = parseDate(e.target.value);
     if (!d) { e.target.value = fmt(S.range[which]); return; }
-    if (d > TODAY) d = TODAY;
+    if (d > today()) d = today();
     S.range[which] = d; S.range.preset = "custom"; S.range.pick = false;
     S.range.view = D(S.range.end.getFullYear(), S.range.end.getMonth() - 1, 1); e.target.value = fmt(d); render();
 });
