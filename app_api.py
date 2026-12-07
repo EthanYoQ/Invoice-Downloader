@@ -4,6 +4,7 @@ import imaplib
 import importlib
 import json
 import os
+import queue
 import re
 import ssl
 import sys
@@ -27,8 +28,9 @@ from glm_runtime import GlmRequestError, GlmRuntime
 from report_service import ReportService
 from run_coordinator import RunCoordinator, RunDependencies, RunImapCancelled, RunRequest
 from run_lifecycle import RunLifecycle, RunState
-from run_progress import Phase
+from run_progress import Phase, PipelineProgress
 from run_state_store import RunStateStore
+from candidate_pipeline import partition_by_invoice_identities, recognized_invoice_identity
 from provider_direct_invoice import DIRECT_INVOICE_FAMILIES
 from url_trace_sanitizer import (
     build_url_evidence,
@@ -151,6 +153,151 @@ class _RunAdmissionSecrets:
         return "_RunAdmissionSecrets(<process-only redacted>)"
 
 
+def _url_slot(candidate):
+    """同一封邮件里同一个链接可以出现多次，文档标识相同；加上序号才能一一对应。"""
+    return candidate.identity.document_id, candidate.sequence
+
+
+class _EmailStreamPlanner:
+    """邮件流的规划线程：建候选、收识别结果、决定每封邮件的链接要不要抓。它不写盘。
+
+    一个线程顺序处理两类消息：新到的邮件（建候选、本地解析、把需要模型的交给远程池）和
+    识别结果。结果按喂入顺序收下，链接的冗余判定因此总能看到同一封及更早邮件识别出的全部发票。
+    落盘留给收尾归约一次做完，中途停止或失败时输出目录里不会留下这次运行的文件。
+    """
+
+    # 已下载但还没开始本地解析的邮件数上限，约两个下载批次；超过后下载线程等待。
+    BACKLOG_EMAILS = 50
+
+    def __init__(self, session, progress):
+        from candidate_pipeline import CandidatePipeline
+
+        self._session = session
+        self._progress = progress
+        self._collector = CandidatePipeline()
+        self._inbox = queue.SimpleQueue()
+        self._slots = threading.BoundedSemaphore(self.BACKLOG_EMAILS)
+        self._next_sequence = 0
+        self._issued = 0
+        self._settled = 0
+        self._ready = {}
+        self._ticket_email = {}
+        self._gates = []
+        self._identities = set()
+        self._url_email = {}
+        self.primary_outcomes = []
+        self.url_candidates = []
+        self.url_outcomes = []
+        self.url_finished_at = {}
+        self.interrupted = False
+        self.error = None
+        self._stream = session._pipeline.stream(
+            lambda outcome, ticket: self._inbox.put(("outcome", ticket, outcome))
+        )
+        self.url_run = session._url_recovery_scheduler.open(
+            self.recover_url, self._url_recovered
+        )
+
+    def accept(self, email_id, sources, worker):
+        """下载线程调用：登记一封到手的邮件；积压满时等待，规划线程已退出则报错。"""
+        while not self._slots.acquire(timeout=0.5):
+            if not worker.is_alive():
+                raise RuntimeError("invoice planner stopped before the mailbox was drained")
+        self._progress.email_downloaded(email_id)
+        self._inbox.put(("email", email_id, tuple(sources)))
+
+    def finish_feeding(self):
+        self._inbox.put(("eof", None, None))
+
+    def recover_url(self, candidate):
+        try:
+            return self._session._recover_deferred_candidate(candidate)
+        finally:
+            self.url_finished_at[candidate.identity.document_id] = time.monotonic()
+
+    def _url_recovered(self, outcome):
+        self.url_outcomes.append(outcome)
+        self._progress.url_done(
+            self._url_email.get(_url_slot(outcome.candidate), "")
+        )
+
+    def run(self):
+        feeding = True
+        try:
+            while feeding or self._settled < self._issued:
+                kind, key, value = self._inbox.get()
+                if kind == "email":
+                    try:
+                        self._plan_email(key, value)
+                    finally:
+                        self._slots.release()
+                elif kind == "outcome":
+                    self._ready[key] = value
+                    self._settle_ready()
+                else:
+                    feeding = False
+        except BaseException as exc:
+            self.error = exc
+            self._session._abort.set()
+        finally:
+            self._stream.close()
+
+    def _plan_email(self, email_id, sources):
+        if all(hasattr(source, "identity") for source in sources):
+            candidates = list(sources)
+        else:
+            candidates = self._collector.collect(
+                sources, sequence_offset=self._next_sequence
+            )
+        if candidates:
+            self._next_sequence = max(
+                self._next_sequence, candidates[-1].sequence + 1
+            )
+        sink = self._session._candidate_sink
+        if sink is not None:
+            for candidate in candidates:
+                sink(candidate)
+        primaries = [c for c in candidates if c.identity.source_kind != "url"]
+        urls = [c for c in candidates if c.identity.source_kind == "url"]
+        self._progress.email_planned(email_id, len(primaries), len(urls))
+        self.url_candidates.extend(urls)
+        for candidate in urls:
+            self._url_email[_url_slot(candidate)] = email_id
+        tickets = range(self._issued, self._issued + len(primaries))
+        self._issued += len(primaries)
+        for ticket in tickets:
+            self._ticket_email[ticket] = email_id
+        self._gates.append((self._issued, email_id, urls))
+        self._open_gates()
+        for ticket, candidate in zip(tickets, primaries):
+            self._stream.feed(candidate, ticket)
+
+    def _settle_ready(self):
+        while self._settled in self._ready:
+            outcome = self._ready.pop(self._settled)
+            email_id = self._ticket_email.pop(self._settled)
+            self._settled += 1
+            self.primary_outcomes.append(outcome)
+            if outcome.status == "cancelled" or self._session._stop_or_abort():
+                self.interrupted = True
+            identity = recognized_invoice_identity(outcome)
+            if identity is not None:
+                self._identities.add(identity)
+            self._progress.document_done(email_id)
+            self._open_gates()
+
+    def _open_gates(self):
+        """邮件及其之前所有邮件的主文档都识别完，才决定它的链接：已被覆盖的不抓，其余交给恢复池。"""
+        while self._gates and self._gates[0][0] <= self._settled:
+            _through, email_id, urls = self._gates.pop(0)
+            if self.interrupted or not urls:
+                continue
+            skipped, pending = partition_by_invoice_identities(urls, self._identities)
+            for _outcome in skipped:
+                self._progress.url_done(email_id)
+            self.url_run.submit(pending)
+
+
 class _ProcessingPipelineSession:
     def __init__(
         self,
@@ -168,9 +315,16 @@ class _ProcessingPipelineSession:
         owned_extractor=None,
         provider_retry_delay_seconds=0.0,
         url_recovery_scheduler=None,
+        candidate_sink=None,
+        abort_event=None,
     ):
         self._api = api
         self.candidates = candidates
+        self._candidate_sink = candidate_sink
+        self._abort = abort_event or threading.Event()
+        self.primary_statuses = set()
+        self.url_fetches_discarded = 0
+        self.url_fetches_late = 0
         self._pipeline = pipeline
         self._archive_service = archive_service
         self._save_path = save_path
@@ -191,27 +345,90 @@ class _ProcessingPipelineSession:
 
             url_recovery_scheduler = DeferredUrlRecoveryScheduler(
                 max_workers=DEFAULT_URL_RECOVERY_MAX_WORKERS,
-                stop_requested=lambda: bool(
-                    getattr(self._api, "_stop_requested", False)
-                ),
+                stop_requested=self._stop_or_abort,
             )
         self._url_recovery_scheduler = url_recovery_scheduler
-        self._provider_url_candidates = []
         self._closed = False
 
-    def extract(self):
-        candidates = list(self.candidates)
-        primary = [
-            candidate
-            for candidate in candidates
-            if candidate.identity.source_kind != "url"
-        ]
-        self._provider_url_candidates = [
-            candidate
-            for candidate in candidates
-            if candidate.identity.source_kind == "url"
-        ]
-        return self._pipeline.extract(primary)
+    def _stop_or_abort(self):
+        return bool(getattr(self._api, "_stop_requested", False)) or self._abort.is_set()
+
+    def _report_phase(self, phase, done=0, total=None):
+        report_phase = getattr(self._api, "_report_phase_progress", None)
+        if callable(report_phase):
+            try:
+                report_phase(phase, done, total)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _source_email_id(source):
+        if hasattr(source, "identity"):
+            return str(source.identity.source_message_uid or "")
+        if not isinstance(source, dict):
+            return ""
+        return str(
+            source.get("message_uid")
+            or source.get("source_message_uid")
+            or source.get("source_email_id")
+            or source.get("email_id")
+            or source.get("uid")
+            or ""
+        )
+
+    def _feed_given_candidates(self, emit):
+        """构造时就给全的候选，按相邻的同一封邮件分批喂入。"""
+        from itertools import groupby
+
+        for email_id, group in groupby(self.candidates, key=self._source_email_id):
+            emit(email_id, list(group))
+
+    def run(self, feed=None, *, emails_total=None):
+        """把邮件流跑成归档报告。
+
+        feed(emit) 在调用线程上执行，每封邮件调用一次 emit(email_id, sources)，sources 是这封邮件的
+        附件与链接候选。规划线程、远程识别池、网页发票恢复池与 feed 并发运行：
+        一封邮件及其之前所有邮件的主文档识别完，它的链接才会决定要不要抓。
+        全部邮件处理完后，在调用线程上做一次归约：落盘、对账、重试、配对并提交。
+        主文档识别完之前被停止时返回 None，此时什么都不落盘也不提交。
+        """
+        if feed is None:
+            feed = self._feed_given_candidates
+            if emails_total is None:
+                emails_total = len(
+                    {self._source_email_id(source) for source in self.candidates}
+                )
+        progress = PipelineProgress(
+            emails_total or 0,
+            publish=getattr(self._api, "_report_pipeline_progress", None),
+        )
+        planner = _EmailStreamPlanner(self, progress)
+        progress.start()
+        worker = threading.Thread(
+            target=planner.run, name="invoice-plan", daemon=True
+        )
+        worker.start()
+        try:
+            feed(lambda email_id, sources: planner.accept(email_id, sources, worker))
+        except BaseException:
+            self._abort.set()
+            raise
+        finally:
+            planner.finish_feeding()
+            worker.join()
+            waiting_since = time.monotonic()
+            planner.url_run.close(
+                lambda: progress.waiting_on_links(time.monotonic() - waiting_since)
+            )
+        if planner.error is not None:
+            raise planner.error
+        self.primary_statuses = {
+            outcome.status for outcome in planner.primary_outcomes
+        }
+        # 到这里还没有任何落盘：只要已经要求停止，就整体放弃，输出目录保持运行前的样子。
+        if planner.interrupted or self._stop_or_abort():
+            return None
+        return self._reduce(planner)
 
     def _record_deferred_outcomes(self, outcomes):
         for outcome in outcomes:
@@ -232,7 +449,7 @@ class _ProcessingPipelineSession:
         resolver = getattr(self._pipeline, "resolve_one", None)
         if callable(resolver):
             return resolver(candidate)
-        outcomes = self._pipeline.extract([candidate], _emit_progress_events=False)
+        outcomes = self._pipeline.extract([candidate])
         if len(outcomes) != 1:
             raise RuntimeError("deferred recovery did not return exactly one outcome")
         return outcomes[0]
@@ -279,18 +496,22 @@ class _ProcessingPipelineSession:
 
     def _wait_for_provider_retry(self, last_failure_at: float) -> bool:
         # 冷却期从失败时刻算起：失败发生在批次早段时，批次跑完往往已经等够了。
-        remaining = self._provider_retry_delay_seconds - (
+        remaining = total = self._provider_retry_delay_seconds - (
             time.monotonic() - last_failure_at
         )
         while remaining > 0:
             if bool(getattr(self._api, "_stop_requested", False)):
                 return False
+            self._report_phase(
+                Phase.RETRY_WAIT, int((total - remaining) * 4), int(total * 4) + 1
+            )
             interval = min(0.25, remaining)
             time.sleep(interval)
             remaining -= interval
         return not bool(getattr(self._api, "_stop_requested", False))
 
-    def archive(self, outcomes):
+    def _reduce(self, planner):
+        """唯一的写盘点：主文档按序号落盘，链接结果对归档证据对账后落盘，再重试、配对、提交。"""
         from archive_service import ArchiveReport
         from candidate_pipeline import partition_redundant_provider_candidates
 
@@ -313,42 +534,58 @@ class _ProcessingPipelineSession:
                 duplicate_count=sum(item.duplicate_count for item in reports),
             )
 
-        primary_outcomes = list(outcomes)
+        archive_total = len(planner.primary_outcomes) + len(planner.url_candidates)
+        self._report_phase(Phase.ARCHIVE, 0, archive_total)
         primary_report = self._archive_service.archive(
-            primary_outcomes, self._save_path, finalize=False
+            planner.primary_outcomes, self._save_path, finalize=False
         )
+        self._report_phase(
+            Phase.ARCHIVE, len(planner.primary_outcomes), archive_total
+        )
+        # 抓取时只看得到当时已识别出的发票；这里用全量归档证据重判一次，
+        # 被更晚邮件的附件覆盖的链接即使已经抓回来也按冗余留档，归档结果与时序无关。
         skipped, pending = partition_redundant_provider_candidates(
-            self._provider_url_candidates,
+            planner.url_candidates,
             primary_report.outcomes,
             canonical_info_by_document_id=self._canonical_info_by_document_id(
                 primary_report.outcomes
             ),
         )
-        skipped_by_document_id = {
-            outcome.candidate.identity.document_id: outcome for outcome in skipped
+        finished_at = planner.url_finished_at
+        recovered = {
+            _url_slot(outcome.candidate): outcome
+            for outcome in list(planner.url_outcomes)
         }
-        deferred_candidates = sorted(
+        not_launched = [
+            candidate
+            for candidate in pending
+            if _url_slot(candidate) not in recovered
+        ]
+        if not_launched:
+            for outcome in self._url_recovery_scheduler.recover(
+                not_launched, planner.recover_url
+            ):
+                recovered[_url_slot(outcome.candidate)] = outcome
+        provider_outcomes = sorted(
             [
-                *(outcome.candidate for outcome in skipped),
-                *pending,
+                *skipped,
+                *(recovered[_url_slot(candidate)] for candidate in pending),
             ],
-            key=lambda candidate: candidate.sequence,
+            key=lambda outcome: outcome.candidate.sequence,
         )
-
-        finished_at = {}
-
-        def recover_one(candidate):
-            skipped_outcome = skipped_by_document_id.get(candidate.identity.document_id)
-            if skipped_outcome is not None:
-                return skipped_outcome
-            try:
-                return self._recover_deferred_candidate(candidate)
-            finally:
-                finished_at[candidate.identity.document_id] = time.monotonic()
-
-        provider_outcomes = self._url_recovery_scheduler.recover(
-            deferred_candidates,
-            recover_one,
+        self.url_fetches_discarded = sum(
+            1
+            for outcome in skipped
+            if _url_slot(outcome.candidate) in recovered
+        )
+        self.url_fetches_late = len(not_launched)
+        self._api._safe_emit_stage_event(
+            "processing_pipeline",
+            "url_reconcile",
+            {
+                "url_fetches_discarded": self.url_fetches_discarded,
+                "url_fetches_late": self.url_fetches_late,
+            },
         )
         self._record_deferred_outcomes(provider_outcomes)
         failed_provider_outcomes = [
@@ -378,6 +615,8 @@ class _ProcessingPipelineSession:
                     archiveable_outcomes, self._save_path, finalize=False
                 )
             )
+
+        self._report_phase(Phase.ARCHIVE, archive_total, archive_total)
 
         archived_evidence = tuple(
             archived
@@ -424,10 +663,21 @@ class _ProcessingPipelineSession:
             default=time.monotonic(),
         )
         if retryable_failures and self._wait_for_provider_retry(last_failure_at):
+            retried = []
+
+            def retry_one(candidate):
+                try:
+                    return self._retry_deferred_candidate(candidate)
+                finally:
+                    retried.append(candidate)
+                    self._report_phase(
+                        Phase.RETRY_URLS, len(retried), len(retryable_failures)
+                    )
+
+            self._report_phase(Phase.RETRY_URLS, 0, len(retryable_failures))
             retry_outcomes = self._url_recovery_scheduler.recover(
                 [outcome.candidate for outcome in retryable_failures],
-                self._retry_deferred_candidate,
-                emit_progress=False,
+                retry_one,
             )
             retried_failures = [
                 outcome
@@ -474,12 +724,7 @@ class _ProcessingPipelineSession:
             ]
         elif retryable_failures:
             retried_failures = list(retryable_failures)
-        report_phase = getattr(self._api, "_report_phase_progress", None)
-        if callable(report_phase):
-            try:
-                report_phase(Phase.ARCHIVE)
-            except Exception:
-                pass
+        self._report_phase(Phase.FINALIZE)
         terminal_failures = sorted(
             [
                 *recovered_failures,
@@ -2011,6 +2256,9 @@ class InvoiceAppAPI:
         # 轮询时旧字段会被同步进状态存储，所以把进度和文案也写回旧字段，避免下次轮询用旧文案覆盖。
         self.progress, self.status_text = self._run_state_store.report_phase(phase, done, total)
 
+    def _report_pipeline_progress(self, pipeline):
+        self.progress, self.status_text = self._run_state_store.report_pipeline(pipeline)
+
     def _begin_run(self, status_text):
         handle = self._active_run_handle
         if handle is not None and handle.state in {RunState.COMPLETED, RunState.FAILED}:
@@ -2651,35 +2899,53 @@ class InvoiceAppAPI:
             self._sync_run_state_store_from_legacy()
             return email_ids
 
-        def candidate(fetcher_email_ids, _request):
-            fetcher = resources["fetcher"]
-            self._append_log("运行", "正在下载并提取附件...", "text-blue-400")
-            try:
-                attachments = fetcher.extract_attachments(fetcher_email_ids)
-            except Exception as exc:
-                if cancelled_imap_abort(fetcher, exc):
-                    raise RunImapCancelled(request.run_id) from exc
-                raise
-            rejected = getattr(fetcher, "date_rejected_after_download", 0)
-            if rejected:
-                self.stats["emails"] = max(0, self.stats.get("emails", 0) - rejected)
-                self._sync_run_state_store_from_legacy()
-            self._append_log("信息", f"共提取到 {len(attachments)} 个附件。", "text-emerald-400")
-            return attachments
+        def process(fetcher, fetcher_email_ids, _request):
+            def download(on_email):
+                try:
+                    attachments = fetcher.extract_attachments(
+                        fetcher_email_ids, on_email=on_email
+                    )
+                except Exception as exc:
+                    if cancelled_imap_abort(fetcher, exc):
+                        raise RunImapCancelled(request.run_id) from exc
+                    raise
+                rejected = getattr(fetcher, "date_rejected_after_download", 0)
+                if rejected:
+                    self.stats["emails"] = max(0, self.stats.get("emails", 0) - rejected)
+                    self._sync_run_state_store_from_legacy()
+                self._append_log("信息", f"共提取到 {len(attachments)} 个附件。", "text-emerald-400")
+                return attachments
 
-        def extract(attachments, _request):
-            compatibility_hook = self.__dict__.get("_run_processing_loop")
-            if callable(compatibility_hook):
-                resources["compatibility_report"] = compatibility_hook(
+            since_date = getattr(self, "_coordinator_since_date", request.date_from)
+            before_date = getattr(self, "_coordinator_before_date", request.date_to)
+            self._append_log("运行", "正在下载邮件并同步识别发票...", "text-blue-400")
+            # 外部引擎（如 DSH 插件）替换整段处理循环时，它要的是一次给全的附件列表。
+            processing_loop_override = self.__dict__.get("_run_processing_loop")
+            if callable(processing_loop_override):
+                download_progress = PipelineProgress(
+                    len(fetcher_email_ids), publish=self._report_pipeline_progress
+                )
+                attachments = download(
+                    lambda email_id, _sources: download_progress.email_downloaded(email_id)
+                )
+                report = processing_loop_override(
                     attachments,
                     api_key,
                     request.save_path,
-                    getattr(self, "_coordinator_since_date", request.date_from),
-                    getattr(self, "_coordinator_before_date", request.date_to),
+                    since_date,
+                    before_date,
                     request.rules_text,
                 )
+                if self.quota_exhausted:
+                    raise QuotaExhaustedError(self.quota_message or "QUOTA_EXHAUSTED")
                 self._sync_run_state_store_from_legacy()
-                return [resources["compatibility_report"]]
+                if report is None:
+                    report = type(
+                        "ProcessingLoopOverrideReport",
+                        (),
+                        {"can_complete": True, "archived_count": 0},
+                    )()
+                return report
             extractor_parameters = inspect.signature(InvoiceExtractor).parameters.values()
             supports_glm_settings = any(
                 parameter.name == "glm_settings"
@@ -2691,35 +2957,20 @@ class InvoiceAppAPI:
                 extractor_kwargs["glm_settings"] = self._settings_store.load() or {}
             extractor = InvoiceExtractor(**extractor_kwargs)
             pipeline = self._create_processing_pipeline_session(
-                attachments,
+                [],
                 api_key,
                 request.save_path,
-                getattr(self, "_coordinator_since_date", request.date_from),
-                getattr(self, "_coordinator_before_date", request.date_to),
+                since_date,
+                before_date,
                 request.rules_text,
                 _extractor=extractor,
                 _owned_extractor=extractor,
             )
             resources["pipeline"] = pipeline
-            return pipeline.extract()
-
-        def archive(outcomes, _request):
-            if "compatibility_report" in resources:
-                if self.quota_exhausted:
-                    raise QuotaExhaustedError(self.quota_message or "QUOTA_EXHAUSTED")
-                report = resources["compatibility_report"]
-                if report is None:
-                    report = type(
-                        "CompatibilityArchiveReport",
-                        (),
-                        {"can_complete": True, "archived_count": 0},
-                    )()
-                return report
-            pipeline = resources["pipeline"]
             try:
-                report = pipeline.archive(outcomes)
+                report = pipeline.run(download, emails_total=len(fetcher_email_ids))
             except ProcessingLoopFailure:
-                statuses = {str(getattr(outcome, "status", "")) for outcome in outcomes}
+                statuses = pipeline.primary_statuses
                 if "quota_exhausted" in statuses or self.quota_exhausted:
                     raise QuotaExhaustedError("QUOTA_EXHAUSTED") from None
                 if "auth_failed" in statuses:
@@ -2758,9 +3009,7 @@ class InvoiceAppAPI:
         return RunDependencies(
             connect=connect,
             scan=scan,
-            candidate=candidate,
-            extract=extract,
-            archive=archive,
+            process=process,
             report_service=ReportService(
                 report_callback=report_callback,
                 disconnect_callback=disconnect_callback,
@@ -2860,8 +3109,7 @@ class InvoiceAppAPI:
             _pairing_finalizer=_pairing_finalizer,
         )
         try:
-            outcomes = session.extract()
-            return session.archive(outcomes)
+            return session.run()
         except (ProcessingLoopFailure, QuotaExceededError, RemoteAuthError):
             raise
         except Exception as exc:
@@ -2900,7 +3148,6 @@ class InvoiceAppAPI:
         from invoice_extractor import InvoiceExtractor
         from url_triage import TriagedUrlRecovery
 
-        candidates = CandidatePipeline().collect(attachments_info)
         output_state_dir = self._output_state_dir(save_path)
         self._migrate_completed_output_state(output_state_dir)
         business_records = self._load_business_records(save_path, output_state_dir, _extractor)
@@ -2911,13 +3158,19 @@ class InvoiceAppAPI:
         trace_store = self._create_document_trace_store(
             output_path=self._run_context.get("debug_trace_path") or None
         )
-        for candidate in candidates:
+        abort_event = threading.Event()
+
+        def stop_requested():
+            return bool(getattr(self, "_stop_requested", False)) or abort_event.is_set()
+
+        def start_trace(candidate):
             trace_store.start_document(
                 source_filename=candidate.source_filename,
                 source_path=candidate.source_path,
                 document_id=candidate.identity.document_id,
                 persistence_is_url=candidate.identity.source_kind == "url",
             )
+
         self._mark_output_run_state(output_state_dir, "running")
 
         worker_factory = _worker_extractor_factory
@@ -2957,17 +3210,6 @@ class InvoiceAppAPI:
             before_date=before_date,
         )
 
-        def progress_reporter(phase):
-            def report(completed, total, percent):
-                self._report_phase_progress(phase, completed, total)
-                self._safe_emit_stage_event(
-                    "extraction_pipeline",
-                    "progress",
-                    {"completed": completed, "total": total, "percent": percent},
-                )
-
-            return report
-
         def _trace(event):
             trace_store.set_fields(event["document_id"], extraction_result=dict(event))
             self._safe_emit_stage_event("extraction_pipeline", "trace", dict(event))
@@ -2997,18 +3239,18 @@ class InvoiceAppAPI:
             remote_extractor=remote,
             max_workers=REMOTE_EXTRACTION_MAX_WORKERS,
             verified_ceiling=remote.verified_ceiling,
-            stop_requested=lambda: bool(getattr(self, "_stop_requested", False)),
-            progress_callback=progress_reporter(Phase.EXTRACT),
+            stop_requested=stop_requested,
             trace_sink=_trace,
         )
         url_recovery_scheduler = DeferredUrlRecoveryScheduler(
             max_workers=DEFAULT_URL_RECOVERY_MAX_WORKERS,
-            stop_requested=lambda: bool(getattr(self, "_stop_requested", False)),
-            progress_callback=progress_reporter(Phase.RECOVER_URLS),
+            stop_requested=stop_requested,
         )
         return _ProcessingPipelineSession(
             api=self,
-            candidates=candidates,
+            candidates=list(attachments_info or []),
+            candidate_sink=start_trace,
+            abort_event=abort_event,
             pipeline=pipeline,
             archive_service=archive_service,
             save_path=save_path,
