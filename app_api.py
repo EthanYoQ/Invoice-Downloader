@@ -277,8 +277,11 @@ class _ProcessingPipelineSession:
             and legacy.get("provider_family")
         )
 
-    def _wait_for_provider_retry(self) -> bool:
-        remaining = self._provider_retry_delay_seconds
+    def _wait_for_provider_retry(self, last_failure_at: float) -> bool:
+        # 冷却期从失败时刻算起：失败发生在批次早段时，批次跑完往往已经等够了。
+        remaining = self._provider_retry_delay_seconds - (
+            time.monotonic() - last_failure_at
+        )
         while remaining > 0:
             if bool(getattr(self._api, "_stop_requested", False)):
                 return False
@@ -332,11 +335,16 @@ class _ProcessingPipelineSession:
             key=lambda candidate: candidate.sequence,
         )
 
+        finished_at = {}
+
         def recover_one(candidate):
             skipped_outcome = skipped_by_document_id.get(candidate.identity.document_id)
             if skipped_outcome is not None:
                 return skipped_outcome
-            return self._recover_deferred_candidate(candidate)
+            try:
+                return self._recover_deferred_candidate(candidate)
+            finally:
+                finished_at[candidate.identity.document_id] = time.monotonic()
 
         provider_outcomes = self._url_recovery_scheduler.recover(
             deferred_candidates,
@@ -408,7 +416,14 @@ class _ProcessingPipelineSession:
         ]
         retried_failures = []
         recovered_retry_failures = []
-        if retryable_failures and self._wait_for_provider_retry():
+        last_failure_at = max(
+            (
+                finished_at.get(document_id, time.monotonic())
+                for document_id in retryable_ids
+            ),
+            default=time.monotonic(),
+        )
+        if retryable_failures and self._wait_for_provider_retry(last_failure_at):
             retry_outcomes = self._url_recovery_scheduler.recover(
                 [outcome.candidate for outcome in retryable_failures],
                 self._retry_deferred_candidate,

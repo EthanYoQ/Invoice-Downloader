@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -79,10 +80,15 @@ def _hidden_windows_asyncio_subprocesses():
 
 def run_url_recovery_job(job_path: str) -> int:
     payload = json.loads(Path(job_path).read_text(encoding="utf-8"))
+    budget_seconds = payload.get("budget_seconds")
+    deadline = (
+        time.monotonic() + float(budget_seconds) if budget_seconds else None
+    )
     with _hidden_windows_asyncio_subprocesses():
         converter = PDFConverter(
             staging_dir=payload["staging_dir"],
             timeout_ms=payload["timeout_ms"],
+            deadline=deadline,
         )
         result = converter.process_invoice_links(
             payload["text_content"],
@@ -91,5 +97,12 @@ def run_url_recovery_job(job_path: str) -> int:
             return_metadata=True,
             candidate_info=payload.get("candidate_info") or {},
         )
+    timing = {
+        key: round(value, 1) if isinstance(value, float) else value
+        for key, value in dict(getattr(converter, "timing", {}) or {}).items()
+    }
+    for item in result:
+        if isinstance(item, dict):
+            item["timing_ms"] = {**dict(item.get("timing_ms") or {}), **timing}
     atomic_write_json(Path(payload["result_path"]), {"result": result})
     return 0

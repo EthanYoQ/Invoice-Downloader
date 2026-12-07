@@ -82,6 +82,8 @@ class PinnedResponseTooLargeError(PinnedHttpError):
 
 class PinnedHttpTransport:
     DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+    # 与浏览器子资源并发取回的线程数一致，并发请求复用长连接，不必每次重新握手。
+    MAX_CONNECTIONS_PER_HOST = 6
     READ_CHUNK_BYTES = 64 * 1024
     RETRYABLE_TRANSPORT_ERRORS = (
         urllib3.exceptions.HTTPError,
@@ -221,7 +223,7 @@ class PinnedHttpTransport:
             if manager is not None:
                 return manager
 
-            kwargs = {"num_pools": 4}
+            kwargs = {"num_pools": 4, "maxsize": self.MAX_CONNECTIONS_PER_HOST}
             if source_address:
                 kwargs["source_address"] = (source_address, 0)
             if urlsplit(plan.original_url).scheme.lower() == "https":
