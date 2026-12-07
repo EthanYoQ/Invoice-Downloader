@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from app_api import InvoiceAppAPI
+from mailbox_scanner import MailboxScanner
 
 
 def run_reserved_worker(api, *args, **kwargs):
@@ -1061,6 +1062,7 @@ def test_real_imap_fetch_disconnect_reaches_run_terminal(
             disconnects.append(True)
 
     monkeypatch.setattr(email_fetcher_module, "EmailFetcher", WorkerFetcher)
+    monkeypatch.setattr(email_fetcher_module, "IMAP_RECONNECT_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(api, "_start_truth_audit_async", lambda *args: None)
     monkeypatch.setattr(
         api, "_safe_emit_run_state_event",
@@ -1082,8 +1084,9 @@ def test_real_imap_fetch_disconnect_reaches_run_terminal(
     assert api.run_state == expected_state
     assert api._run_state_store.terminal_reason == expected_reason
     assert terminal_events == [expected_state]
-    assert disconnects == [True]
-    assert len(fetch_calls) == (2 if phase == "retry" else 1)
+    reconnects = 0 if stop_requested else MailboxScanner.MAX_RECONNECTS
+    assert disconnects == [True] * (1 + reconnects)
+    assert len(fetch_calls) == (2 if phase == "retry" else 1) + reconnects
 
 
 def test_actual_post_fetch_processing_exception_reaches_unresolved_failed_terminal(
