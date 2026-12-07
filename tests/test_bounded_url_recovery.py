@@ -37,9 +37,12 @@ class RecordingRunner(StubRunner):
     def __init__(self, result=None, error=None):
         super().__init__(result=result, error=error)
         self.timeouts = []
+        self.budgets = []
 
     def run(self, command, timeout):
         self.timeouts.append(timeout)
+        job = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+        self.budgets.append(job["budget_seconds"])
         if self.error:
             raise self.error
         return self.result
@@ -85,8 +88,8 @@ def _provider_client(tmp_path, runner):
     return BoundedUrlRecoveryClient(
         staging_dir=tmp_path,
         process_runner=runner,
-        provider_timeout_seconds=0.01,
-        generic_timeout_seconds=0.01,
+        provider_budget_seconds=0.01,
+        generic_budget_seconds=0.01,
     )
 
 
@@ -146,12 +149,21 @@ def test_bounded_client_gives_nuonuo_a_longer_deadline_without_slowing_other_url
         candidate_info={},
     )
 
-    nuonuo, provider, generic = runner.timeouts
+    nuonuo, provider, generic = runner.budgets
     assert (nuonuo, provider) == (60.0, 30.0)
     assert generic < provider
 
 
-def test_generic_deadline_outlasts_inner_page_budget_plus_worker_startup(tmp_path):
+@pytest.mark.parametrize(
+    "candidate_info",
+    [
+        {"provider_family": "nuonuo_scan_invoice"},
+        {"provider_family": "jdcloud_direct_invoice"},
+        {},
+    ],
+    ids=("nuonuo", "provider", "generic"),
+)
+def test_outer_deadline_outlasts_inner_budget_plus_worker_startup(tmp_path, candidate_info):
     runner = RecordingRunner(result=TimedOutResult())
     client = BoundedUrlRecoveryClient(staging_dir=tmp_path, process_runner=runner)
 
@@ -160,15 +172,17 @@ def test_generic_deadline_outlasts_inner_page_budget_plus_worker_startup(tmp_pat
         "invoice",
         "mail-1",
         return_metadata=True,
-        candidate_info={},
+        candidate_info=candidate_info,
     )
 
-    inner_page_seconds = (
-        bounded_url_recovery.GENERIC_NAVIGATION_TIMEOUT_MS
-        + bounded_url_recovery.GENERIC_PAGE_READ_TIMEOUT_MS
-    ) / 1000.0
     measured_worker_cold_start_seconds = 0.86 + 0.13
-    assert runner.timeouts[0] > inner_page_seconds + measured_worker_cold_start_seconds
+    assert runner.timeouts[0] > runner.budgets[0] + measured_worker_cold_start_seconds
+    if not candidate_info:
+        inner_page_seconds = (
+            bounded_url_recovery.GENERIC_NAVIGATION_TIMEOUT_MS
+            + bounded_url_recovery.GENERIC_PAGE_READ_TIMEOUT_MS
+        ) / 1000.0
+        assert runner.budgets[0] >= inner_page_seconds
 
 
 @pytest.mark.parametrize(

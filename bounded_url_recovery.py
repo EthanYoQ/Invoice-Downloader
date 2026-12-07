@@ -11,17 +11,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-# 通用网页路径的内层预算：导航、读正文、渲染 PDF。外层期限由它们推导，
-# 再加子进程与 Chromium 冷启动，保证内层超时先触发、能返回具体原因。
+# 内层预算交给子进程，子进程里的每次请求、重试等待和页面导航都按剩余预算裁剪，
+# 到点自己收尾并返回具体原因。外层期限 = 内层预算 + 子进程与 Chromium 冷启动余量，
+# 只在子进程失控时兜底。
 GENERIC_NAVIGATION_TIMEOUT_MS = 12000
 GENERIC_PAGE_READ_TIMEOUT_MS = 5000
 GENERIC_PAGE_RENDER_ALLOWANCE_SECONDS = 2.0
 WORKER_STARTUP_ALLOWANCE_SECONDS = 3.0
-DEFAULT_GENERIC_DEADLINE_SECONDS = (
+GENERIC_RECOVERY_BUDGET_SECONDS = (
     (GENERIC_NAVIGATION_TIMEOUT_MS + GENERIC_PAGE_READ_TIMEOUT_MS) / 1000.0
     + GENERIC_PAGE_RENDER_ALLOWANCE_SECONDS
-    + WORKER_STARTUP_ALLOWANCE_SECONDS
 )
+PROVIDER_RECOVERY_BUDGET_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,7 @@ def atomic_write_json(path, payload):
 
 class BoundedUrlRecoveryClient:
     FAILURE_STATUSES = frozenset({"failed", "skipped", "provider_recovery_failed"})
-    DEFAULT_PROVIDER_TIMEOUT_OVERRIDES = {
+    DEFAULT_PROVIDER_BUDGET_OVERRIDES = {
         "nuonuo_scan_invoice": 60.0,
     }
 
@@ -130,20 +131,20 @@ class BoundedUrlRecoveryClient:
         self,
         staging_dir="staging",
         process_runner=None,
-        provider_timeout_seconds=30.0,
-        generic_timeout_seconds=DEFAULT_GENERIC_DEADLINE_SECONDS,
+        provider_budget_seconds=PROVIDER_RECOVERY_BUDGET_SECONDS,
+        generic_budget_seconds=GENERIC_RECOVERY_BUDGET_SECONDS,
         timeout_ms=30000,
-        provider_timeout_overrides=None,
+        provider_budget_overrides=None,
     ):
         self.staging_dir = Path(staging_dir).resolve()
         self.process_runner = process_runner or WorkerProcessRunner()
-        self.provider_timeout_seconds = provider_timeout_seconds
-        self.generic_timeout_seconds = generic_timeout_seconds
+        self.provider_budget_seconds = provider_budget_seconds
+        self.generic_budget_seconds = generic_budget_seconds
         self.timeout_ms = timeout_ms
-        self.provider_timeout_overrides = dict(
-            self.DEFAULT_PROVIDER_TIMEOUT_OVERRIDES
-            if provider_timeout_overrides is None
-            else provider_timeout_overrides
+        self.provider_budget_overrides = dict(
+            self.DEFAULT_PROVIDER_BUDGET_OVERRIDES
+            if provider_budget_overrides is None
+            else provider_budget_overrides
         )
 
     def process_invoice_links(
@@ -156,11 +157,12 @@ class BoundedUrlRecoveryClient:
     ):
         candidate_info = dict(candidate_info or {})
         provider_family = str(candidate_info.get("provider_family") or "").strip()
-        timeout = self.generic_timeout_seconds
+        budget = self.generic_budget_seconds
         if provider_family:
-            timeout = self.provider_timeout_overrides.get(
-                provider_family, self.provider_timeout_seconds
+            budget = self.provider_budget_overrides.get(
+                provider_family, self.provider_budget_seconds
             )
+        timeout = budget + WORKER_STARTUP_ALLOWANCE_SECONDS
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         job_dir = Path(tempfile.mkdtemp(prefix="ifai-url-"))
         request_path = job_dir / "request.json"
@@ -176,6 +178,7 @@ class BoundedUrlRecoveryClient:
                 email_id,
                 candidate_info,
                 worker_staging_dir=job_dir,
+                budget_seconds=budget,
             )
             completed = self.process_runner.run(
                 self._worker_command(request_path), timeout=timeout
@@ -214,6 +217,7 @@ class BoundedUrlRecoveryClient:
         email_id,
         candidate_info,
         worker_staging_dir=None,
+        budget_seconds=None,
     ):
         atomic_write_json(
             request_path,
@@ -224,6 +228,7 @@ class BoundedUrlRecoveryClient:
                 "candidate_info": candidate_info,
                 "staging_dir": str(worker_staging_dir or self.staging_dir),
                 "timeout_ms": self.timeout_ms,
+                "budget_seconds": budget_seconds,
                 "result_path": str(result_path),
             },
         )
