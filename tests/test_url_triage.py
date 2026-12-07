@@ -146,6 +146,20 @@ def test_unknown_link_landing_on_html_is_retained_without_rendering(tmp_path):
     assert browser.calls == []
 
 
+def test_redirect_landing_on_a_noise_host_is_labelled_noise_not_http_error(tmp_path):
+    recovery, transport, browser = _recovery(
+        tmp_path,
+        {"https://tr.jd.com/jump/abc": (302, {"Location": "https://survey.medallia.com/x"}, b"")},
+    )
+
+    result = _run(recovery, "https://tr.jd.com/jump/abc")
+
+    assert (result["status"], result["reason_code"]) == ("skipped", "URL_NOISE_HOST_SKIPPED")
+    assert result["url_triage"]["route"] == "http_probe_to_noise"
+    assert [url for _method, url in transport.requested] == ["https://tr.jd.com/jump/abc"]
+    assert browser.calls == []
+
+
 def test_redirect_into_a_private_address_is_rejected_by_the_url_policy(tmp_path):
     recovery, transport, browser = _recovery(
         tmp_path,
@@ -409,8 +423,8 @@ def test_gateway_error_and_blank_pages_do_not_become_review_documents(
     result, page = _generic_page_run(
         monkeypatch,
         tmp_path,
-        "https://www.51fapiao.cn/s/abc",
-        landed_url="https://www.51fapiao.cn/s/abc",
+        "https://brand.example/r/abc",
+        landed_url="https://brand.example/r/abc",
         body_text=body_text,
         visual=visual,
         status=status,
@@ -418,6 +432,27 @@ def test_gateway_error_and_blank_pages_do_not_become_review_documents(
 
     assert (result["status"], result["reason_code"]) == ("skipped", reason)
     assert page.rendered == []
+
+
+@pytest.mark.parametrize(
+    ("body_text", "visual", "status"),
+    [("upstream", True, 502), ("  \n ", False, 200)],
+)
+def test_platform_error_or_blank_page_is_still_shown_for_review_not_silently_retained(
+    monkeypatch, tmp_path, body_text, visual, status
+):
+    result, page = _generic_page_run(
+        monkeypatch,
+        tmp_path,
+        "https://www.51fapiao.cn/s/abc",
+        landed_url="https://www.51fapiao.cn/s/abc",
+        body_text=body_text,
+        visual=visual,
+        status=status,
+    )
+
+    assert result["status"] == "downloaded"
+    assert len(page.rendered) == 1
 
 
 def test_short_platform_page_with_an_invoice_image_is_still_rendered(monkeypatch, tmp_path):

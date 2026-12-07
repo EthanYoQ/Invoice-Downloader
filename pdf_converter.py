@@ -207,11 +207,7 @@ class PDFConverter:
         normalized = str(text or "").lower()
         return any(keyword in normalized for keyword in keywords)
 
-    def _classify_generic_page(
-        self, url, title_text, body_text, response_status=None, has_visual_content=True
-    ):
-        normalized = self._normalized_page_text(url, title_text, body_text)
-        normalized_lower = normalized.lower()
+    def _junk_page_reason(self, normalized_lower, body_text, response_status, has_visual_content):
         if response_status in self.GATEWAY_ERROR_STATUSES or any(
             token in normalized_lower for token in self.GATEWAY_ERROR_TOKENS
         ):
@@ -227,6 +223,24 @@ class PDFConverter:
                 "URL_BLANK_PAGE_SKIPPED",
                 "URL resolved to a blank page and was skipped before PDF generation.",
             )
+        return None
+
+    def _classify_generic_page(
+        self,
+        url,
+        title_text,
+        body_text,
+        response_status=None,
+        has_visual_content=True,
+        skip_junk_pages=True,
+    ):
+        normalized = self._normalized_page_text(url, title_text, body_text)
+        normalized_lower = normalized.lower()
+        # 发票平台上的网关错误或空白页多半是暂时故障，静默留档会漏票，仍渲染给用户复核。
+        if skip_junk_pages:
+            junk = self._junk_page_reason(normalized_lower, body_text, response_status, has_visual_content)
+            if junk:
+                return junk
         auth_tokens = (
             "登录",
             "login",
@@ -2291,17 +2305,18 @@ class PDFConverter:
                     link_meta["page_title"] = self._safe_page_title(page)
                     self._ensure_browser_page_secure(page)
 
+                    on_platform = is_platform_host(url_hostname(url)) or is_platform_host(
+                        url_hostname(effective_page_url)
+                    )
                     reason_code, reason_message = self._classify_generic_page(
                         effective_page_url,
                         link_meta["page_title"],
                         body_text,
                         getattr(response, "status", None),
                         has_visual_content=self._page_has_visual_content(page),
+                        skip_junk_pages=not on_platform,
                     )
-                    if not reason_code and not (
-                        is_platform_host(url_hostname(url))
-                        or is_platform_host(url_hostname(effective_page_url))
-                    ):
+                    if not reason_code and not on_platform:
                         reason_code, reason_message = (
                             "URL_PAGE_PDF_DISABLED_FOR_NON_PLATFORM",
                             "Webpage-to-PDF rendering is limited to invoice platform hosts.",
