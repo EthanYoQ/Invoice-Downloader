@@ -10,7 +10,17 @@ from typing import Any, Callable
 
 from report_service import ReportService, RunFinalizationContext
 from run_lifecycle import RunHandle, RunLifecycle, RunState
+from run_progress import Phase
 from run_state_store import RunStateStore
+
+
+_STAGE_PHASES = {
+    RunState.SCANNING: Phase.CONNECT,
+    RunState.RECOVERING: Phase.DOWNLOAD,
+    RunState.EXTRACTING: Phase.EXTRACT,
+    RunState.ARCHIVING: Phase.RECOVER_URLS,
+    RunState.REPORTING: Phase.REPORT,
+}
 
 
 @dataclass(frozen=True)
@@ -64,6 +74,7 @@ class RunDependencies:
         "finalizer_session",
         "pipeline_close",
         "state_flush",
+        "phase_progress",
     )
 
     def __init__(
@@ -81,6 +92,7 @@ class RunDependencies:
         finalizer_session: Callable[[], Any] | None = None,
         pipeline_close: Callable[[], Any] | None = None,
         state_flush: Callable[[], Any] | None = None,
+        phase_progress: Callable[[Phase, int, int | None], None] | None = None,
     ):
         self.connect = connect
         self.scan = scan or (lambda _session, _request: [])
@@ -98,6 +110,7 @@ class RunDependencies:
         self.finalizer_session = finalizer_session or (lambda: None)
         self.pipeline_close = pipeline_close or (lambda: None)
         self.state_flush = state_flush or (lambda: None)
+        self.phase_progress = phase_progress
 
     def __repr__(self) -> str:
         return "RunDependencies(<process-only redacted dependencies>)"
@@ -133,27 +146,13 @@ class RunCoordinator:
         except TypeError:
             return sum(1 for _item in values)
 
+    def _report(self, phase: Phase, done: int = 0, total: int | None = None) -> None:
+        reporter = self._dependencies.phase_progress or self._state.report_phase
+        reporter(phase, done, total)
+
     def _stage(self, handle: RunHandle, state: RunState, **payload: Any) -> None:
         handle.advance(state)
-        progress = {
-            RunState.SCANNING: 10,
-            RunState.RECOVERING: 30,
-            RunState.EXTRACTING: 45,
-            RunState.ARCHIVING: 90,
-            RunState.REPORTING: 95,
-        }[state]
-        status_text = {
-            RunState.SCANNING: "正在扫描邮件...",
-            RunState.RECOVERING: "正在提取候选文档...",
-            RunState.EXTRACTING: "正在识别发票...",
-            RunState.ARCHIVING: "正在归档发票...",
-            RunState.REPORTING: "正在生成运行报告...",
-        }[state]
-        self._state.update(
-            run_state="running",
-            progress=progress,
-            status_text=status_text,
-        )
+        self._report(_STAGE_PHASES[state])
         callback = self._dependencies.stage_callback
         if callback is not None:
             try:
@@ -245,6 +244,7 @@ class RunCoordinator:
                     session = self._dependencies.connect(request)
                     cancelled = self._cancelled()
                 if not cancelled:
+                    self._report(Phase.SCAN)
                     emails = self._dependencies.scan(session, request)
                     email_count = self._count(emails)
                     self._state.update(statistics={"emails": email_count, "invoices": 0, "errors": 0})
@@ -318,11 +318,8 @@ class RunCoordinator:
                 )
             if acquired_handle.state is not RunState.FINALIZING:
                 self._stage(acquired_handle, RunState.REPORTING)
-            self._state.update(
-                run_state="finalizing",
-                progress=99,
-                status_text="正在收尾...",
-            )
+            self._state.update(run_state="finalizing")
+            self._report(Phase.REPORT, 0, 0)
             context = RunFinalizationContext(
                 run_id=request.run_id,
                 staging_dir=acquired_handle.staging_dir,

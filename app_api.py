@@ -27,6 +27,7 @@ from glm_runtime import GlmRequestError, GlmRuntime
 from report_service import ReportService
 from run_coordinator import RunCoordinator, RunDependencies, RunImapCancelled, RunRequest
 from run_lifecycle import RunLifecycle, RunState
+from run_progress import Phase
 from run_state_store import RunStateStore
 from provider_direct_invoice import DIRECT_INVOICE_FAMILIES
 from url_trace_sanitizer import (
@@ -196,7 +197,6 @@ class _ProcessingPipelineSession:
             )
         self._url_recovery_scheduler = url_recovery_scheduler
         self._provider_url_candidates = []
-        self._candidate_total = len(candidates)
         self._closed = False
 
     def extract(self):
@@ -211,7 +211,7 @@ class _ProcessingPipelineSession:
             for candidate in candidates
             if candidate.identity.source_kind == "url"
         ]
-        return self._pipeline.extract(primary, progress_total=self._candidate_total)
+        return self._pipeline.extract(primary)
 
     def _record_deferred_outcomes(self, outcomes):
         for outcome in outcomes:
@@ -341,8 +341,6 @@ class _ProcessingPipelineSession:
         provider_outcomes = self._url_recovery_scheduler.recover(
             deferred_candidates,
             recover_one,
-            progress_offset=len(primary_outcomes),
-            progress_total=self._candidate_total,
         )
         self._record_deferred_outcomes(provider_outcomes)
         failed_provider_outcomes = [
@@ -461,6 +459,9 @@ class _ProcessingPipelineSession:
             ]
         elif retryable_failures:
             retried_failures = list(retryable_failures)
+        report_phase = getattr(self._api, "_report_phase_progress", None)
+        if callable(report_phase):
+            report_phase(Phase.ARCHIVE)
         terminal_failures = sorted(
             [
                 *recovered_failures,
@@ -1988,6 +1989,12 @@ class InvoiceAppAPI:
             logs=self.logs,
         )
 
+    def _report_phase_progress(self, phase, done=0, total=None):
+        # 工作线程直接改旧字段（日志、统计、归档结果），而每次写入状态存储都会把存储快照回写到旧字段；
+        # 先把旧字段同步进存储，才不会让高频进度写入覆盖掉刚产生的日志与结果。
+        self._sync_run_state_store_from_legacy()
+        self._run_state_store.report_phase(phase, done, total)
+
     def _begin_run(self, status_text):
         handle = self._active_run_handle
         if handle is not None and handle.state in {RunState.COMPLETED, RunState.FAILED}:
@@ -2576,6 +2583,7 @@ class InvoiceAppAPI:
                 progress_callback=lambda message: self._on_email_fetcher_progress(
                     sanitize_runtime_message(message)
                 ),
+                phase_progress=self._report_phase_progress,
             )
             resources["fetcher"] = fetcher
             self._active_fetcher = fetcher
@@ -2620,8 +2628,7 @@ class InvoiceAppAPI:
                 raise
             self.stats["emails"] = len(email_ids)
             self._append_log("信息", f"共匹配到 {len(email_ids)} 封邮件。", "text-emerald-400")
-            if self._stop_requested:
-                self._sync_run_state_store_from_legacy()
+            self._sync_run_state_store_from_legacy()
             return email_ids
 
         def candidate(fetcher_email_ids, _request):
@@ -2745,6 +2752,7 @@ class InvoiceAppAPI:
             finalizer_session=lambda: resources.get("fetcher"),
             pipeline_close=pipeline_close,
             state_flush=self._sync_run_state_store_from_legacy,
+            phase_progress=self._report_phase_progress,
         )
 
 
@@ -2913,14 +2921,16 @@ class InvoiceAppAPI:
             before_date=before_date,
         )
 
-        def _progress(completed, total, percent):
-            self.progress = min(90, 45 + int(percent * 0.45))
-            self.status_text = f"正在解析发票 ({completed}/{total})..."
-            self._safe_emit_stage_event(
-                "extraction_pipeline",
-                "progress",
-                {"completed": completed, "total": total, "percent": percent},
-            )
+        def progress_reporter(phase):
+            def report(completed, total, percent):
+                self._report_phase_progress(phase, completed, total)
+                self._safe_emit_stage_event(
+                    "extraction_pipeline",
+                    "progress",
+                    {"completed": completed, "total": total, "percent": percent},
+                )
+
+            return report
 
         def _trace(event):
             trace_store.set_fields(event["document_id"], extraction_result=dict(event))
@@ -2952,13 +2962,13 @@ class InvoiceAppAPI:
             max_workers=2,
             verified_ceiling=remote.verified_ceiling,
             stop_requested=lambda: bool(getattr(self, "_stop_requested", False)),
-            progress_callback=_progress,
+            progress_callback=progress_reporter(Phase.EXTRACT),
             trace_sink=_trace,
         )
         url_recovery_scheduler = DeferredUrlRecoveryScheduler(
             max_workers=DEFAULT_URL_RECOVERY_MAX_WORKERS,
             stop_requested=lambda: bool(getattr(self, "_stop_requested", False)),
-            progress_callback=_progress,
+            progress_callback=progress_reporter(Phase.RECOVER_URLS),
         )
         return _ProcessingPipelineSession(
             api=self,
@@ -3823,7 +3833,7 @@ class InvoiceAppAPI:
         reset_kwargs = {
             "status_text": "正在准备运行...",
             "run_state": "running",
-            "progress": 5,
+            "progress": 0,
         }
         try:
             self._run_state_store.reset(run_id, **reset_kwargs)
@@ -4058,7 +4068,7 @@ class InvoiceAppAPI:
                 }
             )
             self._packaged_diag_write(
-                "progress_5_written",
+                "progress_reset_written",
                 "start_processing",
                 "success",
                 summary={

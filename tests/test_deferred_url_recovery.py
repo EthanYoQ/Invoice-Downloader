@@ -4,6 +4,8 @@ from collections import Counter
 import threading
 import time
 
+import pytest
+
 from candidate_pipeline import CandidatePipeline
 from deferred_url_recovery import DeferredUrlRecoveryScheduler
 from extraction_pipeline import ExtractionOutcome
@@ -205,16 +207,28 @@ def test_scheduler_progress_runs_on_owner_thread_once_per_candidate_and_retry_ca
             (threading.get_ident(), completed, total, percent)
         ),
     )
-    scheduler.recover(candidates, recover_one, progress_offset=2, progress_total=5)
+    scheduler.recover(candidates, recover_one)
     scheduler.recover(candidates, recover_one, emit_progress=False)
 
     assert worker_threads and owner_thread not in worker_threads
     assert [event[1:] for event in progress] == [
-        (3, 5, 60),
-        (4, 5, 80),
-        (5, 5, 100),
+        (1, 3, 33),
+        (2, 3, 66),
+        (3, 3, 100),
     ]
     assert {event[0] for event in progress} == {owner_thread}
+
+
+def test_scheduler_reports_completion_when_there_is_nothing_to_recover():
+    progress = []
+    scheduler = DeferredUrlRecoveryScheduler(
+        progress_callback=lambda completed, total, percent: progress.append(
+            (completed, total, percent)
+        ),
+    )
+
+    assert scheduler.recover([], lambda _candidate: pytest.fail("nothing to recover")) == []
+    assert progress == [(0, 0, 100)]
 
 
 def test_scheduler_converts_callback_exception_without_losing_candidate():
