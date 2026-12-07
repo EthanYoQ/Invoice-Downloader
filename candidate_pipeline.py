@@ -346,7 +346,7 @@ class CandidatePreflight:
         self.seen_provider_groups: set[str] = set()
         self.url_trace_sink = url_trace_sink
         self._url_flights: dict[str, _UrlFlight] = {}
-        self._recovered_content: dict[str, str] = {}
+        self._recovered_content: dict[tuple[str, str], str] = {}
         self._state_lock = threading.RLock()
 
     @staticmethod
@@ -362,13 +362,18 @@ class CandidatePreflight:
         )
 
     @staticmethod
-    def _url_flight_key(candidate, legacy):
-        key = normalize_url_key(candidate.source_url or candidate.source_path)
+    def _provider_scope(legacy):
         provider_family = str(legacy.get("provider_family") or "").strip()
         if not provider_family:
-            return key
+            return ""
         expected = legacy.get("provider_expected_fields") or {}
-        return f"{key}|{provider_family}|{stable_hash(expected)}"
+        return f"{provider_family}|{stable_hash(expected)}"
+
+    @classmethod
+    def _url_flight_key(cls, candidate, legacy):
+        key = normalize_url_key(candidate.source_url or candidate.source_path)
+        scope = cls._provider_scope(legacy)
+        return f"{key}|{scope}" if scope else key
 
     def _trace_url(self, candidate, payload):
         if self.url_trace_sink is None:
@@ -413,11 +418,21 @@ class CandidatePreflight:
                 legacy,
                 flight.fetched.get("reason_code") or "URL_DOWNLOAD_FAILED",
             )
+        content_hash = ""
         try:
-            flight.fetched = self._fetch_url(candidate, legacy)
+            fetched = self._fetch_url(candidate, legacy)
+            if fetched.get("pdf_path"):
+                try:
+                    content_hash = _stream_sha256(fetched["pdf_path"])
+                except OSError:
+                    fetched = {
+                        "reason_code": "URL_DOWNLOAD_FAILED",
+                        "provider_family": str(fetched["result"].get("provider_family") or ""),
+                        "url_triage": fetched.get("url_triage") or {},
+                    }
+            flight.fetched = fetched
         finally:
             flight.done.set()
-        fetched = flight.fetched
         self._trace_url(
             candidate,
             {
@@ -434,12 +449,10 @@ class CandidatePreflight:
                 fetched.get("reason_code") or "URL_DOWNLOAD_FAILED",
             )
         pdf_path = fetched["pdf_path"]
-        try:
-            content_hash = _stream_sha256(pdf_path)
-        except OSError:
-            return self._url_failure(candidate, legacy, "URL_DOWNLOAD_FAILED")
+        # 平台链接要按各自的预期发票验收，同样的字节换一个预期就不能互相顶替。
+        content_key = (content_hash, self._provider_scope(legacy))
         with self._state_lock:
-            first_key = self._recovered_content.setdefault(content_hash, key)
+            first_key = self._recovered_content.setdefault(content_key, key)
         if first_key != key:
             return self.terminal(
                 candidate, "URL_CONTENT_DUPLICATE_IN_RUN", status="duplicate"

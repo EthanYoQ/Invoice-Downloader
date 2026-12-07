@@ -80,6 +80,11 @@ class PinnedResponseTooLargeError(PinnedHttpError):
         super().__init__("response exceeds configured size limit")
 
 
+class PinnedDeadlineExceededError(PinnedHttpError):
+    def __init__(self):
+        super().__init__("request deadline exceeded")
+
+
 class PinnedHttpTransport:
     DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
     # 与浏览器子资源并发取回的线程数一致，并发请求复用长连接，不必每次重新握手。
@@ -274,7 +279,7 @@ class PinnedHttpTransport:
         return session.prepare_request(request)
 
     @classmethod
-    def _buffer_response(cls, raw, max_response_bytes, decode_content):
+    def _buffer_response(cls, raw, max_response_bytes, decode_content, expired=None):
         try:
             limit = int(max_response_bytes)
         except (TypeError, ValueError) as exc:
@@ -293,11 +298,15 @@ class PinnedHttpTransport:
 
         buffer = bytearray()
         total = 0
+        # read() 要凑满整块才返回，慢速滴灌时截止时间检查不到；有截止时间就改用 read1。
+        read = raw.read if expired is None else raw.read1
         while True:
             read_size = min(cls.READ_CHUNK_BYTES, limit - total + 1)
-            chunk = raw.read(read_size, decode_content=decode_content)
+            chunk = read(read_size, decode_content=decode_content)
             if not chunk:
                 break
+            if expired is not None and expired():
+                raise PinnedDeadlineExceededError()
             total += len(chunk)
             if total > limit:
                 raise PinnedResponseTooLargeError()
@@ -333,6 +342,7 @@ class PinnedHttpTransport:
         max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES,
         read_body=True,
         allow_direct_source_fallback=False,
+        expired=None,
         _source_address=None,
     ):
         prepared = self._prepare_request(
@@ -354,6 +364,8 @@ class PinnedHttpTransport:
             addresses = addresses[:1]
 
         for selected_ip in addresses:
+            if expired is not None and expired():
+                raise PinnedDeadlineExceededError()
             raw = None
             body_consumed = False
             try:
@@ -386,6 +398,7 @@ class PinnedHttpTransport:
                         raw,
                         max_response_bytes=max_response_bytes,
                         decode_content=decode_content,
+                        expired=expired,
                     )
                     body_consumed = True
                 else:
@@ -437,6 +450,7 @@ class PinnedHttpTransport:
                         max_response_bytes=max_response_bytes,
                         read_body=read_body,
                         allow_direct_source_fallback=False,
+                        expired=expired,
                         _source_address=source_address,
                     )
                 except PinnedHttpConnectionError:

@@ -154,8 +154,9 @@ NON_HTTP_NOISE_RULE = "non_http_scheme"
 NOISE_ANCHOR_TOKENS = (
     "unsubscribe", "退订", "取消订阅", "opt out", "opt-out", "optout",
     "privacy", "隐私", "preferences", "偏好设置", "manage subscription",
-    "view in browser", "在浏览器中查看", "浏览器中打开",
 )
+# 通常指邮件的网页版；链接直接指向文件时，这类锚文本说的就是发票本身。
+WEB_VIEW_ANCHOR_TOKENS = ("view in browser", "在浏览器中查看", "浏览器中打开")
 NOISE_PATH_TOKENS = ("unsubscribe", "optout", "opt-out", "/privacy")
 
 # 链接级提示：只看锚文本和 URL 的路径与参数，不看域名，不看邮件正文。
@@ -217,6 +218,9 @@ def normalize_url_key(url: str) -> str:
     authority = host
     if port is not None and port != _DEFAULT_PORTS.get(scheme):
         authority = f"{host}:{port}"
+    userinfo = parts.netloc.rpartition("@")[0]
+    if userinfo:
+        authority = f"{userinfo}@{authority}"
     return urlunsplit((scheme, authority, parts.path or "/", parts.query, parts.fragment))
 
 
@@ -250,7 +254,7 @@ def _decode_proofpoint_v3(url: str) -> str:
     match = _V3_PATTERN.search(url)
     if not match:
         return ""
-    embedded = unquote(match.group("url"))
+    embedded = re.sub(r"^(https?:)/(?!/)", r"\1//", unquote(match.group("url")), flags=re.I)
     encoded = match.group("bytes")
     try:
         replacements = list(
@@ -289,7 +293,7 @@ def _decode_proofpoint(url: str) -> str:
     if path.startswith("/v2/"):
         return html.unescape(unquote(encoded.replace("-", "%").replace("_", "/")))
     if path.startswith("/v1/"):
-        return html.unescape(unquote(encoded))
+        return html.unescape(encoded)
     return ""
 
 
@@ -352,7 +356,10 @@ def has_link_level_hint(url: str, anchor_text: str = "", sender: str = "") -> bo
 
 def _has_noise_marker(url: str, anchor_text: str) -> bool:
     anchor = str(anchor_text or "").lower()
-    if any(token in anchor for token in NOISE_ANCHOR_TOKENS):
+    tokens = NOISE_ANCHOR_TOKENS
+    if _path_extension(url) not in DIRECT_FILE_EXTENSIONS:
+        tokens += WEB_VIEW_ANCHOR_TOKENS
+    if any(token in anchor for token in tokens):
         return True
     path = urlsplit(url).path.lower()
     return any(token in path for token in NOISE_PATH_TOKENS)

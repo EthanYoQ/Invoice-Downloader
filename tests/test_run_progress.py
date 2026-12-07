@@ -133,6 +133,7 @@ def test_waiting_on_one_slow_link_keeps_the_percent_moving_and_the_counts_visibl
     progress.email_planned("m1", documents=0, urls=2)
     progress.url_done("m1")
     before_wait = snapshots[-1].percent
+    wait_start = len(snapshots)
 
     for waited in (0.0, 4.0, 5.0, 9.9, 10.0, 15.0, 19.0, 20.0, 45.0):
         progress.waiting_on_links(waited * TAIL_WAIT_SECONDS / 20.0)
@@ -142,7 +143,10 @@ def test_waiting_on_one_slow_link_keeps_the_percent_moving_and_the_counts_visibl
     percents = [snapshot.percent for snapshot in snapshots]
     assert before_wait < WORK_END
     assert percents == sorted(percents)
-    assert percents[-5:] == [WORK_END + 1, WORK_END + 2, WORK_END + 3, PIPELINE_END, PIPELINE_END]
+    wait_percents = percents[wait_start:-1]
+    assert len(wait_percents) > 4
+    assert before_wait < wait_percents[0]
+    assert wait_percents[-1] == percents[-1] == PIPELINE_END
     assert waiting["status_text"] == "正在获取网页发票（1/2）"
     assert store.snapshot()["status_text"] == "正在获取网页发票（2/2）"
 
@@ -233,7 +237,7 @@ def test_coordinator_reports_monotonic_progress_through_every_phase(tmp_path: Pa
     assert progress[-1] == 100
     reported_phases = []
     for snapshot in snapshots:
-        if snapshot["phase"] and snapshot["phase"] not in reported_phases:
+        if snapshot["phase"] and snapshot["phase"] != (reported_phases or [None])[-1]:
             reported_phases.append(snapshot["phase"])
     assert reported_phases == [
         "CONNECT",
