@@ -1364,7 +1364,6 @@ class EmailFetcher:
             time.sleep(0.1)
         if self._abort_requested:
             return None
-        logging.warning("IMAP connection lost; reconnecting.")
         if not self.connect():
             if self._abort_requested:
                 return None

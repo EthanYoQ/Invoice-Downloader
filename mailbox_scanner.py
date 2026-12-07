@@ -5,10 +5,9 @@ import email
 import email.utils
 import hashlib
 import imaplib
+import logging
 import re
-import socket
 import ssl
-import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Iterable
@@ -110,12 +109,8 @@ class MailboxScanner:
     SEARCH_EXTRA_DAYS = 1
     # INTERNALDATE 离窗口边界超过此天数的邮件，Date 头在下载后从邮件本身补判。
     DEFERRED_DATE_MARGIN_DAYS = 2
-    # 一条整封 FETCH 最多取这么多字节：断线时最多重下这一段，单条命令的时限也因此有界。
+    # 一条整封 FETCH 最多取这么多字节：断线重连后最多重下这一段。
     MAX_FETCH_BYTES = 4_000_000
-    # 命令时限 = 基础秒数 + 预计字节 / 最低速率。读超时只管单次 recv 完全无数据，
-    # 时限管的是数据一点点漏进来、整条命令迟迟不结束的情况。实测慢时约 70 KB/s，这里取一半。
-    COMMAND_BASE_SECONDS = 30.0
-    MIN_BYTES_PER_SECOND = 32 * 1024
     # 连续重连（中间没有任何一条命令成功）的上限，超过才判失败。
     MAX_RECONNECTS = 3
 
@@ -319,11 +314,11 @@ class MailboxScanner:
         for chunk in self._chunks(ordered_uids, self.body_batch_size):
             started = time.perf_counter()
             plans, sizes = self._plan_partial_fetches(chunk) if by_parts else ({}, {})
-            partial = self._fetch_partial_messages(plans, sizes)
+            partial = self._fetch_partial_messages(plans)
             whole = [uid for uid in chunk if uid not in partial]
             fetched, unresolved = {}, []
             for group in self._byte_groups(whole, sizes):
-                group_fetched, group_unresolved = self._fetch_message_subset(group, query, sizes)
+                group_fetched, group_unresolved = self._fetch_message_subset(group, query)
                 fetched.update(group_fetched)
                 unresolved.extend(group_unresolved)
             fetched.update(partial)
@@ -392,23 +387,13 @@ class MailboxScanner:
             group_bytes += size
         yield group
 
-    @staticmethod
-    def _expected_bytes(uids: list[bytes], sizes: dict[bytes, int]) -> int | None:
-        if not sizes or any(uid not in sizes for uid in uids):
-            return None
-        return sum(sizes[uid] for uid in uids)
-
-    def _fetch_partial_messages(
-        self, plans: dict[bytes, PartialPlan], sizes: dict[bytes, int]
-    ) -> dict[bytes, bytes]:
+    def _fetch_partial_messages(self, plans: dict[bytes, PartialPlan]) -> dict[bytes, bytes]:
         groups: dict[str, list[bytes]] = {}
         for uid, plan in plans.items():
             groups.setdefault(plan.fetch_query, []).append(uid)
         rebuilt = {}
         for fetch_query, uids in groups.items():
-            response = self._uid_fetch_with_retry(
-                uids, fetch_query, "partial", expected_bytes=self._expected_bytes(uids, sizes)
-            )
+            response = self._uid_fetch_with_retry(uids, fetch_query, "partial")
             items = parse_fetch_items(response) if response is not None else {}
             for uid in uids:
                 raw = rebuild_message(plans[uid], body_sections(items.get(uid, {})))
@@ -481,13 +466,10 @@ class MailboxScanner:
             parsed.update(self._fetch_header_subset(subset))
         return parsed
 
-    def _fetch_message_subset(self, uids: list[bytes], query: str, sizes=None):
+    def _fetch_message_subset(self, uids: list[bytes], query: str):
         if not uids:
             return {}, []
-        sizes = sizes or {}
-        response = self._uid_fetch_with_retry(
-            uids, query, "message", expected_bytes=self._expected_bytes(uids, sizes)
-        )
+        response = self._uid_fetch_with_retry(uids, query, "message")
         parsed = self._parse_payloads(response, set(uids)) if response is not None else {}
         missing = [uid for uid in uids if uid not in parsed]
         if not missing:
@@ -497,7 +479,7 @@ class MailboxScanner:
             return parsed, list(missing)
         unresolved = []
         for subset in self._split(missing):
-            child_parsed, child_unresolved = self._fetch_message_subset(subset, query, sizes)
+            child_parsed, child_unresolved = self._fetch_message_subset(subset, query)
             parsed.update(child_parsed)
             unresolved.extend(child_unresolved)
         return parsed, unresolved
@@ -528,22 +510,13 @@ class MailboxScanner:
         return ",".join(parts).encode("ascii")
 
     def _uid_fetch_with_retry(
-        self,
-        uids: list[bytes],
-        query: str,
-        purpose: str,
-        *,
-        compress: bool = False,
-        expected_bytes: int | None = 0,
+        self, uids: list[bytes], query: str, purpose: str, *, compress: bool = False
     ):
-        """expected_bytes 是预计响应字节数，用来定命令时限；None 表示未知，只靠读超时。"""
         uid_set = self._uid_set(uids) if compress else b",".join(uids)
         last_error_type = "malformed_response"
         for _attempt in range(1, self.max_attempts + 1):
             try:
-                status, response = self._uid_fetch_reconnecting(
-                    uid_set, query, purpose, expected_bytes
-                )
+                status, response = self._uid_fetch_reconnecting(uid_set, query, purpose)
                 if self.is_ok_status(status) and isinstance(response, (list, tuple)):
                     return response
                 last_error_type = "fetch_status"
@@ -560,14 +533,14 @@ class MailboxScanner:
         )
         return None
 
-    def _uid_fetch_reconnecting(self, uid_set: bytes, query: str, purpose: str, expected_bytes):
-        """连接断开或命令超时时重连并重发同一条 UID FETCH。
+    def _uid_fetch_reconnecting(self, uid_set: bytes, query: str, purpose: str):
+        """连接断开或读超时时重连并重发同一条 UID FETCH。
 
         UID FETCH 只读且幂等，这条命令的结果还没交出去，重发不会漏也不会重。
         """
         while True:
             try:
-                result = self._uid_fetch_within_deadline(uid_set, query, expected_bytes)
+                result = self.mail.uid("FETCH", uid_set, query)
             except Exception as exc:
                 if not isinstance(exc, _CONNECTION_ERRORS):
                     raise
@@ -575,34 +548,6 @@ class MailboxScanner:
                 continue
             self._reconnect_streak = 0
             return result
-
-    def _uid_fetch_within_deadline(self, uid_set: bytes, query: str, expected_bytes):
-        mail = self.mail
-        if expected_bytes is None:
-            return mail.uid("FETCH", uid_set, query)
-        expired = threading.Event()
-
-        def expire():
-            expired.set()
-            sock = getattr(mail, "sock", None)
-            if sock is not None:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-
-        deadline = self.COMMAND_BASE_SECONDS + expected_bytes / self.MIN_BYTES_PER_SECOND
-        timer = threading.Timer(deadline, expire)
-        timer.daemon = True
-        timer.start()
-        try:
-            return mail.uid("FETCH", uid_set, query)
-        except Exception as exc:
-            if expired.is_set():
-                raise TimeoutError("IMAP command exceeded its deadline") from exc
-            raise
-        finally:
-            timer.cancel()
 
     def _reconnect_after(self, exc: BaseException, purpose: str):
         while True:
@@ -615,6 +560,12 @@ class MailboxScanner:
                 )
                 raise MailboxScanError("IMAP FETCH connection failed") from exc
             self._reconnect_streak += 1
+            logging.warning(
+                "IMAP connection lost (%s); reconnecting, attempt %d/%d.",
+                type(exc).__name__,
+                self._reconnect_streak,
+                self.MAX_RECONNECTS,
+            )
             self._emit(
                 "imap_reconnect",
                 purpose=purpose,
@@ -627,7 +578,9 @@ class MailboxScanner:
                 exc = reconnect_exc
                 continue
             if mail is None:
-                raise MailboxScanError("IMAP FETCH connection failed") from exc
+                raise MailboxScanError("IMAP FETCH connection failed") from ConnectionAbortedError(
+                    "IMAP reconnect cancelled by stop request"
+                )
             self.mail = mail
             return
 

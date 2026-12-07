@@ -1,11 +1,9 @@
 """IMAP 下载中途卡住或断开时，重连后从断点续传，每封邮件只交出一次；重试用尽才判失败。"""
 import imaplib
-import threading
 
 import pytest
 
 import email_fetcher as email_fetcher_module
-import mailbox_scanner as mailbox_scanner_module
 from email_fetcher import EmailFetcher
 from mailbox_scanner import MailboxScanError, MailboxScanner
 from tests.test_email_fetcher_imap_filter import build_attachment_message
@@ -25,13 +23,13 @@ MESSAGES = {
 
 class FakeSock:
     def __init__(self):
-        self.closed = threading.Event()
+        self.closed = False
 
     def shutdown(self, _how):
-        self.closed.set()
+        self.closed = True
 
     def close(self):
-        self.closed.set()
+        self.closed = True
 
 
 class Server:
@@ -67,7 +65,7 @@ class FakeMail:
         self.sock.close()
 
     def uid(self, command, uid_set, query):
-        if self.sock.closed.is_set():
+        if self.sock.closed:
             raise imaplib.IMAP4.abort("socket error: EOF")
         requested = uid_set.split(b",")
         if query == MailboxScanner.SIZE_QUERY:
@@ -80,11 +78,7 @@ class FakeMail:
             kind = self.fault[1]
             if kind == "timeout":
                 raise TimeoutError("The read operation timed out")
-            if kind == "eof":
-                raise imaplib.IMAP4.abort("socket error: EOF")
-            if kind == "stall":
-                assert self.sock.closed.wait(5), "watchdog never shut the stalled socket"
-                raise imaplib.IMAP4.abort("socket error: EOF")
+            raise imaplib.IMAP4.abort("socket error: EOF")
         self.server.body_fetches.append(requested)
         parts = []
         for seq, uid in enumerate(requested, 900):
@@ -94,9 +88,7 @@ class FakeMail:
 
 @pytest.fixture
 def run_fetch(tmp_path, monkeypatch):
-    monkeypatch.setattr(mailbox_scanner_module, "IMAP_RECONNECT_BACKOFF_SECONDS", 0, raising=False)
-    monkeypatch.setattr(email_fetcher_module, "IMAP_RECONNECT_BACKOFF_SECONDS", 0, raising=False)
-    monkeypatch.setattr(MailboxScanner, "COMMAND_BASE_SECONDS", 0.2, raising=False)
+    monkeypatch.setattr(email_fetcher_module, "IMAP_RECONNECT_BACKOFF_SECONDS", 0)
 
     def run(faults, *, on_email=None):
         server = Server(faults)
@@ -119,7 +111,7 @@ def run_fetch(tmp_path, monkeypatch):
     return run
 
 
-@pytest.mark.parametrize("kind", ["timeout", "eof", "stall"])
+@pytest.mark.parametrize("kind", ["timeout", "eof"])
 def test_mid_download_failure_reconnects_and_resumes_without_loss_or_duplicates(run_fetch, kind):
     server, handed, error = run_fetch({0: (2, kind)})
 
@@ -127,8 +119,19 @@ def test_mid_download_failure_reconnects_and_resumes_without_loss_or_duplicates(
     assert handed == [uid.decode() for uid in UIDS]
     assert len(server.connections) == 2
     assert server.connections[1].selected == ("INBOX", True)
-    fetched = [uid for call in server.body_fetches for uid in call]
-    assert sorted(fetched, key=int) == UIDS
+    assert [uid for call in server.body_fetches for uid in call] == UIDS
+
+
+def test_large_batch_is_fetched_in_byte_bounded_pieces_and_only_the_lost_piece_is_refetched(
+    run_fetch, monkeypatch
+):
+    monkeypatch.setattr(MailboxScanner, "MAX_FETCH_BYTES", 5 * len(MESSAGES[b"1"]))
+    server, handed, error = run_fetch({0: (3, "timeout")})
+
+    assert error is None
+    assert handed == [uid.decode() for uid in UIDS]
+    assert max(len(call) for call in server.body_fetches) <= 5
+    assert [uid for call in server.body_fetches for uid in call] == UIDS
 
 
 def test_failures_on_every_connection_give_up_after_a_bounded_number_of_reconnects(run_fetch):
