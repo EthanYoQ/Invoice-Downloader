@@ -148,7 +148,10 @@ class RunCoordinator:
 
     def _report(self, phase: Phase, done: int = 0, total: int | None = None) -> None:
         reporter = self._dependencies.phase_progress or self._state.report_phase
-        reporter(phase, done, total)
+        try:
+            reporter(phase, done, total)
+        except Exception:
+            pass
 
     def _stage(self, handle: RunHandle, state: RunState, **payload: Any) -> None:
         handle.advance(state)

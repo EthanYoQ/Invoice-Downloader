@@ -251,3 +251,29 @@ def test_phase_report_keeps_logs_written_directly_to_legacy_fields():
     assert frontend["status_text"] == "正在下载邮件（3/21）"
     assert frontend["progress"] == phase_progress(Phase.DOWNLOAD, 3, 21)[0]
     assert (frontend["phase"], frontend["phase_done"], frontend["phase_total"]) == ("DOWNLOAD", 3, 21)
+
+
+def test_failing_progress_reporter_never_aborts_the_run(tmp_path: Path):
+    store = RunStateStore()
+
+    def broken_reporter(*_args):
+        raise RuntimeError("sync failed")
+
+    coordinator = RunCoordinator(
+        RunLifecycle(),
+        store,
+        RunDependencies(
+            connect=lambda _request: object(),
+            scan=lambda _session, _request: ["mail-1"],
+            report_service=ReportService(),
+            phase_progress=broken_reporter,
+        ),
+    )
+    request = RunRequest("run", "2026-06-01", "2026-06-13", str(tmp_path), "", "account", "qq")
+    handle = coordinator._lifecycle.begin(request.run_id, tmp_path / "staging")
+    store.reset(request.run_id)
+    coordinator.run(request, handle=handle)
+
+    snapshot = store.snapshot()
+    assert snapshot["run_state"] == "completed"
+    assert snapshot["progress"] == 100
