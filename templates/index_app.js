@@ -962,7 +962,7 @@ async function startRun() {
     try {
         await persistUserSettings(settingsOf(), runSettingsOf(), S.runContext);
         savedSig = persistSig();
-        const result = await callApi("start_processing", "", S.save.dir, fmt(S.range.start), fmt(S.range.end), addr(), S.mail.code.trim(), S.model.key.trim());
+        const result = await callApi("start_processing", "", S.save.dir, fmt(S.range.start), fmt(S.range.end), addr(), S.mail.code.trim(), S.model.key.trim(), S.company.name.trim());
         if (!result || !result.success) throw new Error((result && result.message) || "");
         S.starting = false;
         enterRun(null);
