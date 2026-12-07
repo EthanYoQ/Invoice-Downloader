@@ -373,8 +373,13 @@ class AppArchiveAdapter:
                 if registry is None:
                     registry = []
                     self.api._cwt_cancellation_registry = registry
+                # 暂存名可能被截断，撮合要读发件人给的原始附件名。
                 registry.append(
-                    {"file_name": os.path.basename(source_path), "manual_check_path": path}
+                    {
+                        "file_name": metadata.get("original_filename")
+                        or os.path.basename(source_path),
+                        "manual_check_path": path,
+                    }
                 )
             if outcome.status == "quota_exhausted":
                 self.api._mark_quota_exhausted("GLM API 额度不足")
@@ -474,7 +479,8 @@ class AppArchiveAdapter:
                 self.api._cwt_cancellation_registry = registry
             registry.append(
                 {
-                    "file_name": os.path.basename(source_path),
+                    "file_name": metadata.get("original_filename")
+                    or os.path.basename(source_path),
                     "manual_check_path": path,
                 }
             )

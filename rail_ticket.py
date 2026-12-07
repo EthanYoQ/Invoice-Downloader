@@ -41,7 +41,7 @@ def parse_rail_ticket(doc, text):
         fields = fields_from_xbrl(xml_bytes)
     else:
         fields = fields_from_layout(doc, text)
-    if fields is None or not _agrees_with_text_layer(fields, text):
+    if fields is None or not _agrees_with_text_layer(fields, doc, text):
         return None
     return {
         "is_invoice": True,
@@ -112,17 +112,8 @@ def fields_from_layout(doc, text):
     if not any(label in normalized for label in _FARE_LABELS):
         return None
 
-    stations = []
-    travel_dates = set()
-    for block in doc[0].get_text("dict").get("blocks", []):
-        for line in block.get("lines", []):
-            value = _nfc("".join(span.get("text", "") for span in line.get("spans", [])))
-            value = re.sub(r"\s+", "", value)
-            if _STATION_SPAN.fullmatch(value):
-                stations.append((line["bbox"], value))
-            date = _DATE_SPAN.fullmatch(value)
-            if date:
-                travel_dates.add("".join(date.groups()))
+    stations = [(box, value) for box, value in _page_lines(doc) if _STATION_SPAN.fullmatch(value)]
+    travel_dates = _printed_travel_dates(doc)
     if len(stations) != 2 or len(travel_dates) != 1:
         return None
     (left_box, left), (right_box, right) = sorted(stations, key=lambda item: item[0][0])
@@ -149,10 +140,28 @@ def _embedded_rail_xbrl(doc):
     return None
 
 
-def _agrees_with_text_layer(fields, text):
+def _page_lines(doc):
+    for block in doc[0].get_text("dict").get("blocks", []):
+        for line in block.get("lines", []):
+            value = _nfc("".join(span.get("text", "") for span in line.get("spans", [])))
+            yield line["bbox"], re.sub(r"\s+", "", value)
+
+
+def _printed_travel_dates(doc):
+    """乘车日期在票面上独占一行；开票日期带标签，不会被算进来。"""
+    return {
+        "".join(date.groups())
+        for date in (_DATE_SPAN.fullmatch(value) for _box, value in _page_lines(doc))
+        if date
+    }
+
+
+def _agrees_with_text_layer(fields, doc, text):
     compact = re.sub(r"\s+", "", _nfc(text))
-    return fields["number"] in compact and any(
-        f"{symbol}{fields['fare']}" in compact for symbol in ("¥", "￥")
+    return (
+        fields["number"] in compact
+        and any(f"{symbol}{fields['fare']}" in compact for symbol in ("¥", "￥"))
+        and _printed_travel_dates(doc) == {fields["travel_date"]}
     )
 
 
@@ -181,6 +190,8 @@ def _iso_to_yyyymmdd(value):
 
 
 def _valid_yyyymmdd(value):
+    if not re.fullmatch(r"\d{8}", value or ""):
+        return False
     try:
         datetime.strptime(value or "", "%Y%m%d")
     except ValueError:
