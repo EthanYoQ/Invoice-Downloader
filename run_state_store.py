@@ -165,15 +165,21 @@ class RunStateStore:
             self._sync_state_sink(snapshot)
         self._emit(snapshot)
 
-    def report_phase(self, phase: Phase, done: int = 0, total: int | None = None) -> None:
+    def report_phase(self, phase: Phase, done: int = 0, total: int | None = None) -> tuple[int, str]:
+        # 进度会被识别线程和网页恢复线程高频并发上报；这里只改进度字段、不回写旧字段，
+        # 否则整份快照写回会覆盖其他线程刚追加的日志和归档记录。
         progress, status_text = phase_progress(phase, done, total)
-        self.update(
-            progress=progress,
-            status_text=status_text,
-            phase=phase,
-            phase_done=done,
-            phase_total=total or 0,
-        )
+        with self._lock:
+            if self._terminal:
+                return int(self._state["progress"]), str(self._state["status_text"])
+            self._state["phase"] = phase.name
+            self._state["phase_done"] = int(done)
+            self._state["phase_total"] = int(total or 0)
+            self._state["progress"] = max(int(self._state["progress"]), progress)
+            self._state["status_text"] = status_text
+            snapshot = copy.deepcopy(self._state)
+        self._emit(snapshot)
+        return int(snapshot["progress"]), str(snapshot["status_text"])
 
     def elapsed_seconds(self) -> float:
         with self._lock:

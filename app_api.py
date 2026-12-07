@@ -1993,10 +1993,8 @@ class InvoiceAppAPI:
         )
 
     def _report_phase_progress(self, phase, done=0, total=None):
-        # 工作线程直接改旧字段（日志、统计、归档结果），而每次写入状态存储都会把存储快照回写到旧字段；
-        # 先把旧字段同步进存储，才不会让高频进度写入覆盖掉刚产生的日志与结果。
-        self._sync_run_state_store_from_legacy()
-        self._run_state_store.report_phase(phase, done, total)
+        # 轮询时旧字段会被同步进状态存储，所以把进度和文案也写回旧字段，避免下次轮询用旧文案覆盖。
+        self.progress, self.status_text = self._run_state_store.report_phase(phase, done, total)
 
     def _begin_run(self, status_text):
         handle = self._active_run_handle
