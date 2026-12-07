@@ -2000,5 +2000,48 @@ class ProviderUrlRecoveryTests(unittest.TestCase):
         self.assertLess(outcome["elapsed"], 4.0)
 
 
+    def test_provincial_tax_platform_export_link_downloads_directly_on_port_8443(self):
+        url = (
+            "https://dppt.shandong.chinatax.gov.cn:8443/kpfw/fpjfzz/v1/exportDzfpwjEwm"
+            "?Wjgs=PDF&Fphm=26372000000000000001&Kprq=20260601"
+        )
+        requested = []
+
+        class TaxTransport:
+            def request(self, session, method, target, **kwargs):
+                requested.append((target.host, target.port))
+                return FakePinnedResponse(
+                    target.url,
+                    headers={"Content-Type": "application/pdf"},
+                    content=b"%PDF-1.7 tax invoice",
+                )
+
+        policy = PublicUrlPolicy(
+            resolver=lambda host, port: [PUBLIC_ADDRESS],
+            peer_getter=lambda response: (PUBLIC_ADDRESS, 8443),
+            proxy_endpoint=None,
+            allowed_host_ports=PDFConverter.DIRECT_INVOICE_ALLOWED_HOST_PORTS,
+        )
+        converter = PDFConverter(
+            staging_dir=tempfile.mkdtemp(), url_policy=policy, pinned_transport=TaxTransport()
+        )
+        converter._require_playwright = lambda: (_ for _ in ()).throw(
+            AssertionError("Chromium should not be required")
+        )
+        family = infer_direct_invoice_family(url)
+
+        result = converter.process_invoice_links(
+            url,
+            "电子发票",
+            "1",
+            return_metadata=True,
+            candidate_info={"provider_family": family, "source_url": url},
+        )[0]
+
+        self.assertEqual(family, "chinatax_direct_invoice")
+        self.assertEqual(result["status"], "downloaded")
+        self.assertEqual(requested, [("dppt.shandong.chinatax.gov.cn", 8443)])
+
+
 if __name__ == "__main__":
     unittest.main()
