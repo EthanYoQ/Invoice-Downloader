@@ -222,20 +222,25 @@ class EmailFetcherImapFilterTests(unittest.TestCase):
             )
             for uid in range(1, 31)
         }
-        fetcher = self._fetcher(FakeUidMail(messages))
+        mail = FakeUidMail(messages)
+        fetcher = self._fetcher(mail)
         handed_over = []
+        body_fetches_when_handed = {}
 
-        result = fetcher.extract_attachments(
-            list(messages),
-            on_email=lambda email_id, candidates: handed_over.append(
-                (email_id, [item["original_filename"] for item in candidates])
-            ),
-        )
+        def on_email(email_id, candidates):
+            handed_over.append((email_id, [item["original_filename"] for item in candidates]))
+            body_fetches_when_handed[email_id] = sum(
+                1 for call in mail.uid_calls if call[1][1] == MailboxScanner.MESSAGE_QUERY
+            )
+
+        result = fetcher.extract_attachments(list(messages), on_email=on_email)
 
         self.assertEqual(
             handed_over,
             [(str(uid), [f"invoice-{uid}.pdf"]) for uid in range(1, 31)],
         )
+        self.assertEqual(body_fetches_when_handed["1"], 1)
+        self.assertEqual(body_fetches_when_handed["30"], 2)
         self.assertEqual(len(result), 30)
 
     def test_extract_attachments_retries_only_uid_missing_from_batch_metadata(self):

@@ -87,6 +87,13 @@ def local_day_in_window(value: dt.datetime | None, since: dt.date, before: dt.da
     return day >= since and (before is None or day < before)
 
 
+def _shift(day: dt.date, days: dt.timedelta) -> dt.date:
+    try:
+        return day + days
+    except OverflowError:
+        return dt.date.max if days > dt.timedelta(0) else dt.date.min
+
+
 def _imap_date(value: dt.date) -> str:
     return f"{value.day:02d}-{_IMAP_MONTHS[value.month - 1]}-{value.year}"
 
@@ -147,6 +154,7 @@ class MailboxScanner:
         # reconnect(mailbox) 返回已登录并选中邮箱的新连接；返回 None 表示已要求停止，不再重连。
         self.reconnect = reconnect
         self._mailbox = "INBOX"
+        self._uidvalidity: dict[str, bytes] = {}
         self._reconnect_streak = 0
 
     def scan(
@@ -216,16 +224,18 @@ class MailboxScanner:
         return local_day_in_window(message_date, since, before)
 
     def _prefilter_bounds(self, since: dt.date, before: dt.date | None):
-        return since - self.prefilter_margin, (before + self.prefilter_margin if before is not None else None)
+        return _shift(since, -self.prefilter_margin), (
+            _shift(before, self.prefilter_margin) if before is not None else None
+        )
 
     def _search_date_candidates(self, since: dt.date, before: dt.date | None) -> list[bytes] | None:
         # 服务端 SEARCH 有两种静默失败：条件被忽略而返回全部邮件，或少返回。前者用必为空的哨兵查询识别；
         # 后者无法识别，所以只对实测过的通道开启，并在 Date 头阶段重新套用 INTERNALDATE 粗筛口径。
         extra = dt.timedelta(days=self.SEARCH_EXTRA_DAYS)
         lower, upper = self._prefilter_bounds(since, before)
-        criteria = ["SINCE", _imap_date(lower - extra)]
+        criteria = ["SINCE", _imap_date(_shift(lower, -extra))]
         if upper is not None:
-            criteria += ["BEFORE", _imap_date(upper + extra)]
+            criteria += ["BEFORE", _imap_date(_shift(upper, extra))]
         sentinel = self._uid_search("BEFORE", "01-Jan-1990")
         if sentinel is None or sentinel:
             self._emit("server_date_search_untrusted", reason="sentinel" if sentinel else "search_failed")
@@ -238,10 +248,10 @@ class MailboxScanner:
 
     def _search_interior(self, since: dt.date, before: dt.date | None, candidates: list[bytes]) -> set[bytes]:
         margin = dt.timedelta(days=self.DEFERRED_DATE_MARGIN_DAYS + self.SEARCH_EXTRA_DAYS)
-        inner_since = since + margin
+        inner_since = _shift(since, margin)
         criteria = ["SINCE", _imap_date(inner_since)]
         if before is not None:
-            inner_before = before - margin
+            inner_before = _shift(before, -margin)
             if inner_before <= inner_since:
                 return set()
             criteria += ["BEFORE", _imap_date(inner_before)]
@@ -273,8 +283,7 @@ class MailboxScanner:
     ) -> list[bytes]:
         # INTERNALDATE 读自服务端索引，比冷存储里的 Date 头快一个数量级；
         # 外扩窗口用来容纳 Date 头与到达时间的偏差，读不到 INTERNALDATE 的邮件一律保留。
-        lower = since - self.prefilter_margin
-        upper = before + self.prefilter_margin if before is not None else None
+        lower, upper = self._prefilter_bounds(since, before)
         total = len(uids) * 2
         candidates = []
         done = 0
@@ -303,6 +312,21 @@ class MailboxScanner:
             raise MailboxScanError("IMAP SELECT failed") from exc
         if not self.is_ok_status(status):
             raise MailboxScanError("IMAP SELECT failed")
+        self._check_uidvalidity(self.mail)
+
+    def _check_uidvalidity(self, mail):
+        """扫描得到的 UID 只在同一个 UIDVALIDITY 下指同一封邮件；变了就失败，不混用两代 UID。服务器没报时照旧。"""
+        response = getattr(mail, "response", None)
+        if response is None:
+            return
+        _code, data = response("UIDVALIDITY")
+        value = data[0] if data else None
+        if value is None:
+            return
+        known = self._uidvalidity.setdefault(self._mailbox, value)
+        if known != value:
+            self._emit("imap_uidvalidity_changed")
+            raise MailboxScanError("IMAP UIDVALIDITY changed")
 
     def iter_message_batches(
         self, uids: Iterable[bytes], query: str | None = None, *, by_parts: bool = False
@@ -518,6 +542,7 @@ class MailboxScanner:
             try:
                 status, response = self._uid_fetch_reconnecting(uid_set, query, purpose)
                 if self.is_ok_status(status) and isinstance(response, (list, tuple)):
+                    self._reconnect_streak = 0
                     return response
                 last_error_type = "fetch_status"
             except MailboxScanError:
@@ -546,7 +571,6 @@ class MailboxScanner:
                     raise
                 self._reconnect_after(exc, purpose)
                 continue
-            self._reconnect_streak = 0
             return result
 
     def _reconnect_after(self, exc: BaseException, purpose: str):
@@ -582,6 +606,7 @@ class MailboxScanner:
                     "IMAP reconnect cancelled by stop request"
                 )
             self.mail = mail
+            self._check_uidvalidity(mail)
             return
 
     @classmethod

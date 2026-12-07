@@ -150,17 +150,17 @@ def test_plan_fetches_body_and_invoice_parts_and_skips_media_and_unnamed_parts()
 @pytest.mark.parametrize(
     "view, fetch",
     [
-        (PartView("application/vnd.openxmlformats-officedocument", "attachment", "清单.docx"), True),
-        (PartView("application/octet-stream", "attachment", "26117000000451954314"), True),
-        (PartView("application/octet-stream", "attachment", ""), True),
-        (PartView("video/mp4", "attachment", "发票.pdf"), True),
-        (PartView("application/ofd", "attachment", "dzfp.OFD"), True),
-        (PartView("application/octet-stream", "attachment", "录音.m4a"), False),
-        (PartView("audio/mpeg", "attachment", "voice"), True),
-        (PartView("audio/mpeg", "attachment", "voice.bin"), False),
-        (PartView("image/png", "inline", None), False),
-        (PartView("text/plain", "none", None), True),
-        (PartView("text/html", "attachment", None), False),
+        (PartView("application/vnd.openxmlformats-officedocument", "清单.docx"), True),
+        (PartView("application/octet-stream", "26117000000451954314"), True),
+        (PartView("application/octet-stream", ""), True),
+        (PartView("video/mp4", "发票.pdf"), True),
+        (PartView("application/ofd", "dzfp.OFD"), True),
+        (PartView("application/octet-stream", "录音.m4a"), False),
+        (PartView("audio/mpeg", "voice"), True),
+        (PartView("audio/mpeg", "voice.bin"), False),
+        (PartView("image/png", None), False),
+        (PartView("text/plain", None), True),
+        (PartView("text/html", None), True),
     ],
 )
 def test_part_rules_skip_only_what_cannot_be_an_invoice(view, fetch):
@@ -220,7 +220,7 @@ def test_partial_response_missing_a_section_falls_back_to_whole_message(monkeypa
     assert any(event["event"] == "partial_fetch_fallback_whole" for event in events)
 
 
-def test_skipped_part_whose_real_header_names_a_pdf_is_fetched_whole(monkeypatch):
+def test_skipped_part_whose_real_header_names_an_invoice_image_is_fetched_whole(monkeypatch):
     monkeypatch.setattr(MailboxScanner, "LARGE_MESSAGE_BYTES", 1000)
     lying_sections = dict(SECTIONS)
     lying_sections["3.MIME"] = (

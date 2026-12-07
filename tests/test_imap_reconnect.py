@@ -140,7 +140,7 @@ def test_failures_on_every_connection_give_up_after_a_bounded_number_of_reconnec
 
     assert isinstance(error, MailboxScanError)
     assert handed == []
-    assert 2 <= len(server.connections) <= 6
+    assert len(server.connections) == 1 + MailboxScanner.MAX_RECONNECTS
 
 
 def test_stop_during_a_failed_read_does_not_reconnect(run_fetch):
