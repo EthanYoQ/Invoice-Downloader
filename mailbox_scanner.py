@@ -163,15 +163,13 @@ class MailboxScanner:
 
         candidates = self._search_date_candidates(since, before) if server_date_search else None
         searched = None
+        interior: set[bytes] = set()
         if candidates is None:
             uids = self._search_all_uids()
             searched = len(uids)
             candidates = self._prefilter_by_internal_date(uids, since, before)
-        interior = (
-            self._search_interior(since, before, candidates)
-            if server_date_search and defer_interior_dates
-            else set()
-        )
+        elif defer_interior_dates:
+            interior = self._search_interior(since, before, candidates)
         boundary = [uid for uid in candidates if uid not in interior]
         progress_base = searched or 0
         headers: dict[bytes, MessageRef] = {}

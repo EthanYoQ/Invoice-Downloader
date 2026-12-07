@@ -463,3 +463,26 @@ def test_interior_search_returning_non_candidates_disables_deferral():
     )
 
     assert [(ref.uid, ref.date_deferred) for ref in refs] == [(b"2", False), (b"3", False)]
+
+
+def test_failed_date_search_falls_back_to_internaldate_prefilter_without_deferral():
+    dates = {b"2": ("Wed, 10 Jun 2026 10:00:00 +0800", "10-Jun-2026 10:00:00 +0800")}
+
+    class FailingSearchMail(FakeUidMail):
+        def uid(self, command, *args):
+            if command.upper() == "SEARCH" and args[1:] == SENTINEL:
+                self.uid_calls.append((command, args))
+                return "ok", [b""]
+            if command.upper() == "SEARCH" and args[1:] != ("ALL",):
+                self.uid_calls.append((command, args))
+                return "NO", [b"busy"]
+            return super().uid(command, *args)
+
+    mail = FailingSearchMail(b"2", _headers_for(dates), internal_dates={b"2": "10-Jun-2026 10:00:00 +0800"})
+    refs = MailboxScanner(mail).scan(
+        dt.date(2026, 6, 1), dt.date(2026, 6, 14), server_date_search=True, defer_interior_dates=True
+    )
+
+    assert [(ref.uid, ref.date_deferred) for ref in refs] == [(b"2", False)]
+    assert ("SEARCH", (None, "ALL")) in mail.uid_calls
+    assert ("SEARCH", (None,) + INTERIOR) not in mail.uid_calls
