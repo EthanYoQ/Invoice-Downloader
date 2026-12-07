@@ -14,6 +14,19 @@ DIRECT_INVOICE_FAMILIES = (
 )
 
 
+# 全国统一电子发票服务平台各省（含计划单列市）的二维码下载入口，形如
+# https://dppt.<地区>.chinatax.gov.cn:8443/kpfw/fpjfzz/v1/exportDzfpwjEwm?...
+CHINATAX_DPPT_REGIONS = (
+    "beijing", "tianjin", "hebei", "shanxi", "neimenggu", "liaoning", "jilin",
+    "heilongjiang", "shanghai", "jiangsu", "zhejiang", "anhui", "fujian", "jiangxi",
+    "shandong", "henan", "hubei", "hunan", "guangdong", "guangxi", "hainan",
+    "chongqing", "sichuan", "guizhou", "yunnan", "xizang", "shaanxi", "gansu",
+    "qinghai", "ningxia", "xinjiang", "dalian", "ningbo", "xiamen", "qingdao", "shenzhen",
+)
+CHINATAX_DPPT_HOSTS = frozenset(f"dppt.{region}.chinatax.gov.cn" for region in CHINATAX_DPPT_REGIONS)
+CHINATAX_DPPT_PORT = 8443
+
+
 def _compact_text(value):
     return re.sub(r"\s+", "", str(value or "")).strip().lower()
 
@@ -50,7 +63,7 @@ def infer_direct_invoice_family(url):
     parsed = urlparse(str(url or "").strip())
     host = (parsed.hostname or "").lower()
     path = (parsed.path or "").lower()
-    if host == "dppt.beijing.chinatax.gov.cn" and "/kpfw/fpjfzz/v1/exportdzfpwjewm" in path:
+    if host in CHINATAX_DPPT_HOSTS and "/kpfw/fpjfzz/v1/exportdzfpwjewm" in path:
         return "chinatax_direct_invoice"
     if host == "fp.bwjf.cn" and (path.startswith("/u/") or path.startswith("/downsigninvoice")):
         return "bwjf_signed_invoice"

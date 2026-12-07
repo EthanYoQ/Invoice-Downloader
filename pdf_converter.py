@@ -41,6 +41,8 @@ from provider_baiwang import (
     parse_baiwang_xml_fields,
 )
 from provider_direct_invoice import (
+    CHINATAX_DPPT_HOSTS,
+    CHINATAX_DPPT_PORT,
     DIRECT_INVOICE_FAMILIES,
     build_direct_invoice_group_key,
     collect_direct_invoice_candidate_urls,
@@ -71,7 +73,7 @@ class RecoveryDeadlineExceeded(RuntimeError):
 
 class PDFConverter:
     DIRECT_INVOICE_ALLOWED_HOST_PORTS = frozenset(
-        {("dppt.beijing.chinatax.gov.cn", 8443)}
+        (host, CHINATAX_DPPT_PORT) for host in CHINATAX_DPPT_HOSTS
     )
     DIRECT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
     BROWSER_DOCUMENT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
