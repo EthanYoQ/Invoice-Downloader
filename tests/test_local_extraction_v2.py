@@ -8,7 +8,7 @@ import fitz
 import pytest
 
 from app_archive_adapter import AppArchiveAdapter
-from candidate_pipeline import CandidatePipeline
+from candidate_pipeline import CandidatePipeline, CandidatePreflight
 from extraction_pipeline import ExtractionOutcome, ExtractionPipeline, RemoteExtractionRequest
 from invoice_extractor import InvoiceExtractor
 from url_trace_sanitizer import sanitize_persistence_payload
@@ -421,3 +421,17 @@ def test_trace_records_route_engine_and_timing_per_document():
     assert (persisted["route"], persisted["engine"]) == ("remote", "track_a")
     assert persisted["remote_ms"] == by_sequence[1]["remote_ms"]
     json.dumps(events)
+
+
+def test_trace_persists_non_invoice_reason_code():
+    events = []
+    ExtractionPipeline(
+        local_parser=lambda candidate: CandidatePreflight.terminal(
+            candidate, "NONINVOICE_BLANK_PDF"
+        ),
+        remote_extractor=lambda candidate: pytest.fail("non-invoice must not reach the model"),
+        trace_sink=events.append,
+    ).extract([_candidate(0)])
+
+    persisted = sanitize_persistence_payload(dict(events[0]))
+    assert (persisted["route"], persisted["reason_code"]) == ("local", "NONINVOICE_BLANK_PDF")
