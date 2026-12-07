@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -169,6 +170,7 @@ class BoundedUrlRecoveryClient:
         result_path = job_dir / "result.json"
 
         result = None
+        worker_wall_ms = None
         try:
             self._write_job(
                 request_path,
@@ -180,9 +182,11 @@ class BoundedUrlRecoveryClient:
                 worker_staging_dir=job_dir,
                 budget_seconds=budget,
             )
+            started = time.perf_counter()
             completed = self.process_runner.run(
                 self._worker_command(request_path), timeout=timeout
             )
+            worker_wall_ms = round((time.perf_counter() - started) * 1000.0, 1)
             if getattr(completed, "timed_out", False):
                 result = [self._failure("URL_RECOVERY_DEADLINE_EXCEEDED", timeout, candidate_info, text_content)]
             elif getattr(completed, "returncode", None) != 0:
@@ -197,6 +201,14 @@ class BoundedUrlRecoveryClient:
             result = [self._failure("URL_RECOVERY_WORKER_FAILED", timeout, candidate_info, text_content)]
         finally:
             shutil.rmtree(job_dir, ignore_errors=True)
+
+        if result and worker_wall_ms is not None:
+            for item in result:
+                item["timing_ms"] = {
+                    **dict(item.get("timing_ms") or {}),
+                    "worker_wall_ms": worker_wall_ms,
+                    "budget_seconds": budget,
+                }
 
         if return_metadata:
             return result
