@@ -845,7 +845,7 @@ def test_connection_uses_text_runtime_and_keeps_success_shape(monkeypatch):
 
     result = api.test_connection("", "", "valid-local-key")
 
-    assert result == {"success": True, "message": "连接成功 - 智谱 GLM 服务已就绪"}
+    assert result == {"success": True, "code": "ok", "message": "连接成功 - 智谱 GLM 服务已就绪"}
     assert captured["request"][0] == "text"
     assert captured["request"][2]["attempts"] == 1
     assert captured["request"][2]["timeout_seconds"] == 15
@@ -853,18 +853,18 @@ def test_connection_uses_text_runtime_and_keeps_success_shape(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("http_status", "business_code", "reason", "message"),
+    ("http_status", "business_code", "reason", "code", "message"),
     [
-        (401, None, "http_error", "连接失败 - API Key 鉴权未通过或无效"),
-        (402, None, "http_error", "连接失败 - GLM API 额度已耗尽，请充值或更换 API Key"),
-        (429, None, "rate_limited", "连接失败 - 触发限流，请求并发过高"),
-        (200, 1302, "rate_limited", "连接失败 - 触发限流，请求并发过高"),
-        (None, None, "timeout", "API连接失败 - 请求超时，请检查您的网络连接"),
-        (None, None, "connection_error", "API连接失败 - 无法连接到智谱 API 服务器"),
+        (401, None, "http_error", "unauthorized", "连接失败 - API Key 鉴权未通过或无效"),
+        (402, None, "http_error", "quota", "连接失败 - GLM API 额度已耗尽，请充值或更换 API Key"),
+        (429, None, "rate_limited", "rate_limited", "连接失败 - 触发限流，请求并发过高"),
+        (200, 1302, "rate_limited", "rate_limited", "连接失败 - 触发限流，请求并发过高"),
+        (None, None, "timeout", "timeout", "API连接失败 - 请求超时，请检查您的网络连接"),
+        (None, None, "connection_error", "connection", "API连接失败 - 无法连接到智谱 API 服务器"),
     ],
 )
 def test_connection_maps_sanitized_runtime_failures(
-    monkeypatch, http_status, business_code, reason, message
+    monkeypatch, http_status, business_code, reason, code, message
 ):
     symbols = _runtime_symbols()
 
@@ -883,6 +883,7 @@ def test_connection_maps_sanitized_runtime_failures(
     monkeypatch.setattr(app_api, "GlmRuntime", Runtime)
     assert InvoiceAppAPI().test_connection("", "", "valid-local-key") == {
         "success": False,
+        "code": code,
         "message": message,
     }
 
@@ -903,7 +904,7 @@ def test_connection_does_not_echo_unexpected_runtime_exception(monkeypatch):
     monkeypatch.setattr(app_api, "GlmRuntime", Runtime)
     result = InvoiceAppAPI().test_connection("", "", "valid-local-key")
 
-    assert result == {"success": False, "message": "网络或API未知异常: GLM 请求失败"}
+    assert result == {"success": False, "code": "unknown", "message": "网络或API未知异常: GLM 请求失败"}
     assert secret not in repr(result)
 
 
