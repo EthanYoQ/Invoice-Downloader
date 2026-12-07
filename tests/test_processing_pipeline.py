@@ -863,7 +863,7 @@ def test_short_invoice_number_never_suppresses_cross_email_provider_url(tmp_path
     assert pending == [candidates[1]]
 
 
-def test_extraction_progress_supports_monotonic_multi_phase_offsets():
+def test_extraction_progress_counts_only_the_extracted_batch():
     progress = []
     candidates = [_candidate(0), _candidate(1)]
     pipeline = ExtractionPipeline(
@@ -874,10 +874,9 @@ def test_extraction_progress_supports_monotonic_multi_phase_offsets():
         ),
     )
 
-    pipeline.extract(candidates, progress_offset=3, progress_total=5)
+    pipeline.extract(candidates)
 
-    assert progress[0] == (3, 5, 60)
-    assert progress[-1] == (5, 5, 100)
+    assert progress == [(0, 2, 0), (1, 2, 50), (2, 2, 100)]
 
 
 def test_processing_session_never_downloads_exact_archived_provider_url(tmp_path):
