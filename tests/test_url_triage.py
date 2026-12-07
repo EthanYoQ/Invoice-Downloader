@@ -445,3 +445,43 @@ def test_wrapped_platform_link_that_fails_stays_unresolved_like_a_provider_link(
     assert (outcome.status, outcome.reason_code) == ("unresolved", "URL_RECOVERY_DEADLINE_EXCEEDED")
     assert outcome.candidate.identity == candidate.identity
     assert outcome.candidate.to_legacy()["provider_family"] == "nuonuo_scan_invoice"
+
+
+def test_links_retained_at_the_entry_gate_still_leave_a_triage_trace(tmp_path):
+    from email_fetcher import _build_link_candidate_decision
+
+    trace_path = tmp_path / "debug_trace.jsonl"
+    store = _FallbackDocumentTraceStore(output_path=str(trace_path))
+    url = "https://survey.medallia.com/?abc"
+    decision = _build_link_candidate_decision(
+        url, "Take our survey", tier=1, sender_addr="", subject="电子发票", body_text="下载发票"
+    )
+    (candidate,) = CandidatePipeline().collect(
+        [{**decision, "filepath": url, "email_id": "mail-1", "is_url": True}]
+    )
+    store.start_document(
+        source_filename="",
+        source_path=candidate.source_path,
+        document_id=candidate.identity.document_id,
+        persistence_is_url=True,
+    )
+    recovery, transport, browser = _recovery(tmp_path)
+    preflight = _preflight(
+        recovery,
+        trace_sink=lambda document_id, payload: store.set_fields(document_id, url_triage=payload),
+    )
+
+    outcome = preflight(candidate)
+    store.flush()
+
+    assert (outcome.status, outcome.reason_code) == ("retained", "B_URL_NOISE_HOST_RETAINED")
+    assert transport.requested == [] and browser.calls == []
+    (row,) = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
+    assert row["url_triage"] == {
+        "host_class": "noise",
+        "rule": "host:survey",
+        "route": "prefilter_retained",
+        "verdict": "retained",
+        "reason_code": "B_URL_NOISE_HOST_RETAINED",
+        "elapsed_ms": 0.0,
+    }
