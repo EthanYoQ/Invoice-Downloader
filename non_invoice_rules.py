@@ -1,7 +1,7 @@
 """附件侧的非发票判定规则表。
 
 只在全部本地解析器都没有解出文档之后才使用。命中的文档直接留档，不送模型，
-也不进待人工复核。每条规则带一个原因码和一句中文说明，诊断里能看到是哪条规则做的判定。
+也不进待人工复核。规则码就是诊断里的原因码，能看出是哪条规则做的判定。
 """
 
 import os
@@ -46,27 +46,23 @@ class PdfFacts:
 @dataclass(frozen=True)
 class NonInvoiceRule:
     code: str
-    reason: str
     applies: Callable[[PdfFacts], bool]
 
 
 NON_INVOICE_RULES = (
     NonInvoiceRule(
         "NONINVOICE_BLANK_PDF",
-        "文本层不足 20 个字符，页面没有图片，也没有大量矢量图形，没有可识别的内容",
         lambda facts: len(facts.compact_text) < BLANK_TEXT_MAX_CHARS
         and facts.image_count == 0
         and facts.max_drawings_per_page <= BLANK_MAX_DRAWINGS_PER_PAGE,
     ),
     NonInvoiceRule(
         "NONINVOICE_BOOKING_CANCELLATION",
-        "附件名是预订取消知会或取消通知，正文没有任何发票标识",
         lambda facts: _CANCELLATION_TITLE.search(facts.filename) is not None
         and not facts.has_invoice_marker,
     ),
     NonInvoiceRule(
         "NONINVOICE_TRAVEL_AGENCY_NO_NUMBER_NO_AMOUNT",
-        "差旅服务商文件，正文既没有发票标识，也没有任何金额",
         lambda facts: facts.from_travel_agency
         and not facts.has_invoice_marker
         and not facts.has_amount,
