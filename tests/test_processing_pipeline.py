@@ -35,6 +35,21 @@ def _candidate(sequence: int, name: str | None = None, **metadata) -> DocumentCa
     )[0]
 
 
+class _ExtractFedStream:
+    """把只实现 extract(batch) 的流水线替身接到流式接口上：每喂一个候选就识别一个。"""
+
+    def __init__(self, pipeline, on_outcome):
+        self._pipeline = pipeline
+        self._on_outcome = on_outcome
+
+    def feed(self, candidate, tag=None):
+        for outcome in self._pipeline.extract([candidate]):
+            self._on_outcome(outcome, tag)
+
+    def close(self):
+        return None
+
+
 def _url_candidate(sequence: int, **metadata) -> DocumentCandidate:
     return CandidatePipeline().collect(
         [
@@ -451,42 +466,6 @@ def test_executor_submit_exception_becomes_outcome_and_later_candidate_continues
     assert "secret" not in outcomes[0].message
 
 
-def test_remote_completion_emits_progress_before_slower_batch_finishes():
-    first_done = threading.Event()
-    release_second = threading.Event()
-    progress = []
-
-    def remote(candidate):
-        if candidate.sequence == 0:
-            first_done.set()
-            return {"sequence": 0}
-        assert release_second.wait(timeout=2)
-        return {"sequence": 1}
-
-    pipeline = ExtractionPipeline(
-        local_parser=lambda _candidate: None,
-        remote_extractor=remote,
-        max_workers=2,
-        progress_callback=lambda completed, total, percent: progress.append(
-            (completed, total, percent)
-        ),
-    )
-    result = []
-    worker = threading.Thread(
-        target=lambda: result.extend(pipeline.extract([_candidate(0), _candidate(1)]))
-    )
-    worker.start()
-    assert first_done.wait(timeout=2)
-    deadline = time.time() + 2
-    while time.time() < deadline and not any(completed == 1 for completed, *_ in progress):
-        time.sleep(0.01)
-
-    assert any(completed == 1 for completed, *_ in progress)
-    release_second.set()
-    worker.join(timeout=2)
-    assert not worker.is_alive()
-
-
 def test_duplicate_sequences_do_not_overwrite_or_hide_terminal_outcomes():
     first = _candidate(0, name="a.pdf")
     second = _candidate(0, name="b.pdf")
@@ -863,22 +842,6 @@ def test_short_invoice_number_never_suppresses_cross_email_provider_url(tmp_path
     assert pending == [candidates[1]]
 
 
-def test_extraction_progress_counts_only_the_extracted_batch():
-    progress = []
-    candidates = [_candidate(0), _candidate(1)]
-    pipeline = ExtractionPipeline(
-        local_parser=lambda candidate: {"sequence": candidate.sequence},
-        remote_extractor=lambda _candidate: pytest.fail("remote must not run"),
-        progress_callback=lambda completed, total, percent: progress.append(
-            (completed, total, percent)
-        ),
-    )
-
-    pipeline.extract(candidates)
-
-    assert progress == [(0, 2, 0), (1, 2, 50), (2, 2, 100)]
-
-
 def test_processing_session_never_downloads_exact_archived_provider_url(tmp_path):
     candidates = CandidatePipeline().collect(
         [
@@ -897,6 +860,9 @@ def test_processing_session_never_downloads_exact_archived_provider_url(tmp_path
     class FakePipeline:
         def __init__(self):
             self.calls = []
+
+        def stream(self, on_outcome):
+            return _ExtractFedStream(self, on_outcome)
 
         def extract(self, batch, **progress):
             batch = list(batch)
@@ -999,8 +965,7 @@ def test_processing_session_never_downloads_exact_archived_provider_url(tmp_path
         owned_extractor=None,
     )
 
-    outcomes = session.extract()
-    report = session.archive(outcomes)
+    report = session.run()
 
     assert len(pipeline.calls) == 1
     assert report.can_complete is True
@@ -1037,6 +1002,9 @@ def test_processing_session_reconciles_failure_only_after_sibling_url_archives(
     class FakePipeline:
         def __init__(self):
             self.calls = []
+
+        def stream(self, on_outcome):
+            return _ExtractFedStream(self, on_outcome)
 
         def extract(self, batch, **progress):
             batch = list(batch)
@@ -1130,7 +1098,7 @@ def test_processing_session_reconciles_failure_only_after_sibling_url_archives(
         trace_store=trace_store,
     )
 
-    report = session.archive(session.extract())
+    report = session.run()
 
     assert report.unresolved_count == 0
     assert report.archived_count == 1
@@ -1171,6 +1139,9 @@ def test_processing_session_retries_uncovered_strong_provider_failure(
         def __init__(self):
             self.provider_attempts = 0
             self.retry_attempts = 0
+
+        def stream(self, on_outcome):
+            return _ExtractFedStream(self, on_outcome)
 
         def extract(self, batch, **_progress):
             batch = list(batch)
@@ -1227,7 +1198,7 @@ def test_processing_session_retries_uncovered_strong_provider_failure(
         provider_retry_delay_seconds=0,
     )
 
-    report = session.archive(session.extract())
+    report = session.run()
 
     assert pipeline.provider_attempts == 1
     assert pipeline.retry_attempts == 1
@@ -1334,6 +1305,9 @@ def test_processing_session_provider_retry_wait_is_cancellable(tmp_path, monkeyp
     )[0]
 
     class PipelineStub:
+        def stream(self, on_outcome):
+            return _ExtractFedStream(self, on_outcome)
+
         def extract(self, batch, **_progress):
             batch = list(batch)
             if not batch:
@@ -1387,7 +1361,7 @@ def test_processing_session_provider_retry_wait_is_cancellable(tmp_path, monkeyp
     )
 
     with pytest.raises(ProcessingLoopFailure, match="PROCESSING_PIPELINE_INCOMPLETE"):
-        session.archive(session.extract())
+        session.run()
 
     assert sleep_calls and max(sleep_calls) <= 0.25
 
@@ -1425,6 +1399,9 @@ def test_provider_retry_cooldown_counts_from_the_failure_not_the_batch_end(
 
     class FakePipeline:
         retry_attempts = 0
+
+        def stream(self, on_outcome):
+            return _ExtractFedStream(self, on_outcome)
 
         def extract(self, batch, **_progress):
             outcomes = []
@@ -1484,7 +1461,7 @@ def test_provider_retry_cooldown_counts_from_the_failure_not_the_batch_end(
     )
 
     try:
-        session.archive(session.extract())
+        session.run()
     except ProcessingLoopFailure:
         pass
 
@@ -1584,36 +1561,11 @@ def test_archive_pairing_fails_closed_before_overwriting_existing_target(tmp_pat
     assert folio.exists()
 
 
-def test_progress_is_monotonic_bounded_and_has_stable_total():
-    events: list[tuple[int, int, int]] = []
-    candidates = [_candidate(index) for index in range(4)]
-
-    ExtractionPipeline(
-        local_parser=lambda _candidate: None,
-        remote_extractor=lambda candidate: {"sequence": candidate.sequence},
-        progress_callback=lambda completed, total, percent: events.append(
-            (completed, total, percent)
-        ),
-        max_workers=2,
-    ).extract(candidates)
-
-    assert events[0] == (0, 4, 0)
-    assert events[-1] == (4, 4, 100)
-    assert {total for _completed, total, _percent in events} == {4}
-    assert [percent for _completed, _total, percent in events] == sorted(
-        percent for _completed, _total, percent in events
-    )
-    assert all(0 <= percent <= 100 for _completed, _total, percent in events)
-
-
-def test_no_progress_or_trace_events_are_emitted_after_terminal_return():
+def test_no_trace_events_are_emitted_after_terminal_return():
     events: list[tuple[str, int]] = []
     pipeline = ExtractionPipeline(
         local_parser=lambda _candidate: None,
         remote_extractor=lambda candidate: {"sequence": candidate.sequence},
-        progress_callback=lambda completed, _total, _percent: events.append(
-            ("progress", completed)
-        ),
         trace_sink=lambda _event: events.append(("trace", len(events))),
     )
 
@@ -1631,10 +1583,7 @@ def test_executor_is_closed_when_submission_fails(monkeypatch):
         def __init__(self, **_kwargs):
             pass
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
+        def shutdown(self, **_kwargs):
             cancelled["closed"] += 1
 
         def submit(self, *_args, **_kwargs):
@@ -1703,7 +1652,7 @@ def test_app_api_processing_compatibility_path_delegates_to_all_three_pipeline_m
     assert "SharedRuntimeRemoteExtractor" in source
     assert "ArchiveService" in source
     assert "AppArchiveAdapter" in source
-    assert ".archive(" in source
+    assert ".run(" in source
     assert "delegate_batch" not in source
     assert "_run_processing_loop_legacy_with_extractor" not in source
     assert "def _prepare_local" not in source
@@ -1799,7 +1748,6 @@ def test_production_app_bridge_models_once_archives_in_order_and_cleans_sidecar(
     assert archive_order == [0, 1]
     assert report.duplicate_count == 1
     assert report.can_complete is True
-    assert any(event == "progress" for _stage, event, _payload in progress_events)
     assert not hasattr(api, "_pipeline_sidecar")
 
 
@@ -2538,6 +2486,9 @@ def test_deferred_recovery_never_archives_from_worker_thread(tmp_path: Path):
     archive_threads = set()
 
     class PipelineStub:
+        def stream(self, on_outcome):
+            return _ExtractFedStream(self, on_outcome)
+
         def extract(self, batch, **_kwargs):
             assert list(batch) == []
             return []
@@ -2580,7 +2531,7 @@ def test_deferred_recovery_never_archives_from_worker_thread(tmp_path: Path):
         url_recovery_scheduler=DeferredUrlRecoveryScheduler(max_workers=2),
     )
 
-    report = session.archive(session.extract())
+    report = session.run()
 
     assert report.archived_count == 2
     assert recovery_threads and owner_thread not in recovery_threads
@@ -2627,6 +2578,9 @@ def test_generic_browser_deadline_cannot_block_provider_archive_or_pair_finalize
     )
 
     class PipelineStub:
+        def stream(self, on_outcome):
+            return _ExtractFedStream(self, on_outcome)
+
         def extract(self, batch, **_progress):
             assert list(batch) == [candidates[0]]
             return [
@@ -2725,7 +2679,7 @@ def test_generic_browser_deadline_cannot_block_provider_archive_or_pair_finalize
         url_recovery_scheduler=DeferredUrlRecoveryScheduler(max_workers=2),
     )
 
-    report = session.archive(session.extract())
+    report = session.run()
 
     expected_names = [
         "20260610-住宿-01-发票_424.15元.pdf",
@@ -2770,15 +2724,22 @@ def test_run_dependencies_do_not_repeat_terminal_cancellation_matching(
     report = SimpleNamespace(can_complete=True, archived_count=0)
 
     class PipelineStub:
-        def extract(self):
-            return []
+        primary_statuses = frozenset()
 
-        def archive(self, _outcomes):
+        def run(self, feed, *, emails_total):
+            assert emails_total == 0
+            feed(lambda *_args: pytest.fail("no email to emit"))
             api._cwt_cancellation_matching(str(tmp_path / "output"))
             return report
 
         def close(self):
             return None
+
+    class FetcherStub:
+        date_rejected_after_download = 0
+
+        def extract_attachments(self, _email_ids, on_email=None):
+            return []
 
     api._create_processing_pipeline_session = lambda *_args, **_kwargs: PipelineStub()
     request = RunRequest(
@@ -2797,8 +2758,7 @@ def test_run_dependencies_do_not_repeat_terminal_cancellation_matching(
         api_key="key",
     )
 
-    outcomes = dependencies.extract([], request)
-    assert dependencies.archive(outcomes, request) is report
+    assert dependencies.process(FetcherStub(), [], request) is report
 
     assert calls == [str(tmp_path / "output")]
 

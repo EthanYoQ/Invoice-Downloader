@@ -654,20 +654,52 @@ def _normalized_invoice_number(value):
     return "".join(character for character in str(value or "") if character.isdigit())
 
 
-def _strong_archived_invoice_identities(
-    archived_outcomes, canonical_info_by_document_id
-):
-    identities = set()
-    supporting_type_tokens = (
-        "行程单",
-        "水单",
-        "收据",
-        "确认单",
-        "itinerary",
-        "folio",
-        "receipt",
-        "confirmation",
+_SUPPORTING_TYPE_TOKENS = (
+    "行程单",
+    "水单",
+    "收据",
+    "确认单",
+    "itinerary",
+    "folio",
+    "receipt",
+    "confirmation",
+)
+
+
+def _main_invoice_identity(candidate, info):
+    """主发票的（邮件，发票号）身份；行程单、水单等附属单据返回 None。"""
+    if not isinstance(info, Mapping):
+        return None
+    document_type = str(info.get("Type") or info.get("type") or "").lower()
+    if (
+        info.get("is_invoice") is not True
+        or info.get("_is_itinerary") is True
+        or info.get("_is_folio") is True
+        or any(token in document_type for token in _SUPPORTING_TYPE_TOKENS)
+    ):
+        return None
+    number = _normalized_invoice_number(
+        info.get("InvoiceNumber") or info.get("invoice_number")
     )
+    source_uid = str(candidate.identity.source_message_uid or "").strip()
+    return (source_uid, number) if source_uid and number else None
+
+
+def recognized_invoice_identity(outcome):
+    """识别结果指向的主发票身份，落盘之前就能得到。
+
+    只用来提前决定同一张发票的链接要不要抓；判断错了不影响结果，归约时会用归档证据重判。
+    """
+    if outcome.status != "resolved":
+        return None
+    return _main_invoice_identity(
+        outcome.candidate, outcome.to_legacy_payload().get("info_json")
+    )
+
+
+def archived_invoice_identities(archived_outcomes, canonical_info_by_document_id):
+    """已归档主发票的（邮件，发票号）身份集合。"""
+    identities = set()
     for archived in archived_outcomes:
         outcome = getattr(archived, "outcome", None)
         archive_path = str(getattr(archived, "archive_path", "") or "")
@@ -679,41 +711,19 @@ def _strong_archived_invoice_identities(
             or not os.path.isfile(archive_path)
         ):
             continue
-        info = canonical_info_by_document_id.get(
-            outcome.candidate.identity.document_id
+        identity = _main_invoice_identity(
+            outcome.candidate,
+            canonical_info_by_document_id.get(outcome.candidate.identity.document_id),
         )
-        if not isinstance(info, Mapping):
-            continue
-        document_type = str(info.get("Type") or info.get("type") or "").lower()
-        if (
-            info.get("is_invoice") is not True
-            or info.get("_is_itinerary") is True
-            or info.get("_is_folio") is True
-            or any(token in document_type for token in supporting_type_tokens)
-        ):
-            continue
-        recovered_number = _normalized_invoice_number(
-            info.get("InvoiceNumber") or info.get("invoice_number")
-        )
-        source_uid = str(outcome.candidate.identity.source_message_uid or "").strip()
-        if source_uid and recovered_number:
-            identities.add((source_uid, recovered_number))
+        if identity is not None:
+            identities.add(identity)
     return identities
 
 
-def partition_redundant_provider_candidates(
-    candidates,
-    primary_outcomes,
-    *,
-    canonical_info_by_document_id,
-):
-    """Skip a provider URL only after an exact same-email invoice is archived."""
+def partition_by_invoice_identities(candidates, recovered_identities):
+    """发票身份已在给定集合里的平台链接判为冗余留档，其余原样返回待抓。"""
     from extraction_pipeline import ExtractionOutcome
 
-    recovered_identities = _strong_archived_invoice_identities(
-        primary_outcomes,
-        canonical_info_by_document_id,
-    )
     recovered_full_invoice_numbers = {
         invoice_number
         for _source_uid, invoice_number in recovered_identities
@@ -756,3 +766,15 @@ def partition_redundant_provider_candidates(
             )
         )
     return skipped, pending
+
+
+def partition_redundant_provider_candidates(
+    candidates,
+    primary_outcomes,
+    *,
+    canonical_info_by_document_id,
+):
+    return partition_by_invoice_identities(
+        candidates,
+        archived_invoice_identities(primary_outcomes, canonical_info_by_document_id),
+    )

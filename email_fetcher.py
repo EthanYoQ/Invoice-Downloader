@@ -1849,8 +1849,12 @@ class EmailFetcher:
 
         return results
 
-    def extract_attachments(self, email_ids, mailbox="INBOX"):
-        """1.3 Extract direct file attachments via 4-tier funnel filtering"""
+    def extract_attachments(self, email_ids, mailbox="INBOX", on_email=None):
+        """1.3 Extract direct file attachments via 4-tier funnel filtering
+
+        on_email(email_id, candidates) 在每封邮件处理完时调用一次，候选是这封邮件产出的附件与链接；
+        被跳过或读取失败的邮件也会以空列表调用，调用方据此按邮件推进后续处理。
+        """
         if not self.mail:
             return []
 
@@ -1886,8 +1890,6 @@ class EmailFetcher:
                 })
 
         batch_total = max(1, (len(ordered_email_ids) + scanner.body_batch_size - 1) // scanner.body_batch_size)
-        emails_done = 0
-        self._report_phase(Phase.DOWNLOAD, emails_done, len(ordered_email_ids))
         for batch_index, message_batch in enumerate(
             scanner.iter_message_batches(ordered_email_ids, by_parts=True), start=1
         ):
@@ -1897,6 +1899,7 @@ class EmailFetcher:
 
             for e_id in chunk:
                 email_id_str = self._safe_email_id(e_id)
+                email_result_start = len(results)
                 email_diag = {
                     "email_id": email_id_str,
                     "sender": "",
@@ -2573,8 +2576,8 @@ class EmailFetcher:
                     attachment_info = None
                     processed_attachment = None
                     payload = None
-                    emails_done += 1
-                    self._report_phase(Phase.DOWNLOAD, emails_done, len(ordered_email_ids))
+                    if on_email is not None:
+                        on_email(email_id_str, results[email_result_start:])
 
             time.sleep(EMAIL_FETCH_LOOP_PAUSE_SECONDS)
             prefetched_messages.clear()

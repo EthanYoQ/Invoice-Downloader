@@ -5,7 +5,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
-from run_progress import Phase, phase_progress
+from run_progress import Phase, PipelineSnapshot, describe_progress, phase_progress, pipeline_status
 
 
 _TERMINAL_STATES = {"completed", "failed"}
@@ -49,6 +49,7 @@ class RunStateStore:
             "phase": "",
             "phase_done": 0,
             "phase_total": 0,
+            "stages": {},
         }
 
     def _emit(self, snapshot: dict[str, Any]) -> None:
@@ -128,6 +129,7 @@ class RunStateStore:
                 self._state["phase"] = phase.name
                 self._state["phase_done"] = int(phase_done)
                 self._state["phase_total"] = int(phase_total)
+                self._state["stages"] = {}
             if progress is not None:
                 bounded = max(0, min(100, int(progress)))
                 self._state["progress"] = max(int(self._state["progress"]), bounded)
@@ -165,21 +167,41 @@ class RunStateStore:
             self._sync_state_sink(snapshot)
         self._emit(snapshot)
 
-    def report_phase(self, phase: Phase, done: int = 0, total: int | None = None) -> tuple[int, str]:
+    def _publish_progress(
+        self,
+        phase_name: str,
+        done: int,
+        total: int,
+        stages: dict[str, dict[str, int]],
+        progress: int,
+        status_text: str,
+    ) -> tuple[int, str]:
         # 进度会被识别线程和网页恢复线程高频并发上报；这里只改进度字段、不回写旧字段，
         # 否则整份快照写回会覆盖其他线程刚追加的日志和归档记录。
-        progress, status_text = phase_progress(phase, done, total)
         with self._lock:
             if self._terminal:
                 return int(self._state["progress"]), str(self._state["status_text"])
-            self._state["phase"] = phase.name
+            self._state["phase"] = phase_name
             self._state["phase_done"] = int(done)
-            self._state["phase_total"] = int(total or 0)
+            self._state["phase_total"] = int(total)
+            self._state["stages"] = stages
             self._state["progress"] = max(int(self._state["progress"]), progress)
             self._state["status_text"] = status_text
-            snapshot = copy.deepcopy(self._state)
-        self._emit(snapshot)
-        return int(snapshot["progress"]), str(snapshot["status_text"])
+            result = int(self._state["progress"]), status_text
+            snapshot = copy.deepcopy(self._state) if self._event_sink is not None else None
+        if snapshot is not None:
+            self._emit(snapshot)
+        return result
+
+    def report_phase(self, phase: Phase, done: int = 0, total: int | None = None) -> tuple[int, str]:
+        progress, status_text = phase_progress(phase, done, total)
+        return self._publish_progress(phase.name, done, total or 0, {}, progress, status_text)
+
+    def report_pipeline(self, pipeline: PipelineSnapshot) -> tuple[int, str]:
+        """并发段上报：phase 字段取领头段，stages 带上三段各自的计数。"""
+        stages = pipeline.stages()
+        lead, done, total, status_text = pipeline_status(stages)
+        return self._publish_progress(lead.name, done, total, stages, pipeline.percent, status_text)
 
     def elapsed_seconds(self) -> float:
         with self._lock:
@@ -286,16 +308,19 @@ class RunStateStore:
         snapshot["raw_date_range"] = str(raw_date_range or "")
         snapshot["imap_query_range"] = str(imap_query_range or "")
         snapshot["elapsed_seconds"] = self.elapsed_seconds()
-        phase_name = snapshot.get("phase")
         if (
-            phase_name in Phase.__members__
-            and snapshot.get("run_state") == "running"
+            snapshot.get("run_state") == "running"
             and not snapshot.get("stop_requested")
             and not snapshot.get("quota_exhausted")
         ):
-            # 阶段字段只由 report_phase 在锁内写入，轮询同步旧字段时可能把文案改回上一阶段；
-            # 运行中以阶段字段推导文案，保证显示的永远是最新阶段。
-            _, snapshot["status_text"] = phase_progress(
-                Phase[phase_name], snapshot.get("phase_done", 0), snapshot.get("phase_total", 0)
+            # 阶段字段只在锁内由进度上报写入，轮询同步旧字段时可能把文案改回上一阶段；
+            # 运行中以阶段字段推导文案，保证显示的永远是最新进展。
+            derived = describe_progress(
+                str(snapshot.get("phase") or ""),
+                snapshot.get("phase_done", 0),
+                snapshot.get("phase_total", 0),
+                snapshot.get("stages"),
             )
+            if derived is not None:
+                snapshot["status_text"] = derived
         return snapshot
