@@ -573,3 +573,47 @@ def test_partial_read_failure_closes_without_releasing_dirty_connection():
     assert raw.lifecycle == ["close"]
     assert raw.closed == 1
     assert raw.released == 0
+
+
+def test_response_headers_that_outlive_the_deadline_end_the_request():
+    import threading
+    import time
+
+    from pinned_http import PinnedDeadlineExceededError
+
+    late = FakeRawResponse()
+    headers_sent = threading.Event()
+
+    class SlowHeaderManager:
+        def request(self, *_args, **_kwargs):
+            headers_sent.wait(timeout=5)
+            return late
+
+    transport = PinnedHttpTransport(pool_manager_factory=lambda **kwargs: SlowHeaderManager())
+    deadline = time.monotonic() + 0.2
+    started = time.monotonic()
+
+    with pytest.raises(PinnedDeadlineExceededError):
+        transport.request(
+            requests.Session(), "GET", single_ip_target(), expired=lambda: time.monotonic() > deadline
+        )
+
+    assert time.monotonic() - started < 2
+    headers_sent.set()
+    for _ in range(50):
+        if late.closed:
+            break
+        time.sleep(0.02)
+    assert late.closed == 1
+
+
+@pytest.mark.parametrize(
+    "requirements",
+    ["requirements.release.txt", "plugins/dsh-invoice-downloader/runtime/requirements-headless.txt"],
+)
+def test_runtime_requirements_install_a_urllib3_with_read1(requirements):
+    from pathlib import Path
+
+    lines = (Path(__file__).resolve().parents[1] / requirements).read_text(encoding="utf-8").splitlines()
+
+    assert "urllib3>=2.2" in lines

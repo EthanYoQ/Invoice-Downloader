@@ -15,6 +15,8 @@ TRAVEL_AGENCY_MARKERS = ("CITSGBT", "CITS-AmericanExpress", "国旅运通")
 INVOICE_MARKERS = ("发票号码", "电子发票", "发票代码", "invoice")
 BLANK_TEXT_MAX_CHARS = 20
 BLANK_MAX_DRAWINGS_PER_PAGE = 50
+# 页眉标志一般只占页面百分之几；图片超过一成面积就可能装着票面，文本层看不到。
+TEXT_PAGE_MAX_IMAGE_SHARE = 0.1
 _AMOUNT_SHAPES = re.compile(
     r"\d+\.\d{1,2}(?!\d)|[¥￥]\s*\d|\d\s*(?:元|CNY|RMB)|(?:CNY|RMB)\s*\d",
     re.IGNORECASE,
@@ -28,6 +30,7 @@ class PdfFacts:
     looks_blank: bool
     filename: str
     covers_all_pages: bool
+    every_page_readable_as_text: bool
 
     @property
     def has_invoice_marker(self):
@@ -36,7 +39,7 @@ class PdfFacts:
 
     @property
     def has_text_layer(self):
-        return len(self.compact_text) >= BLANK_TEXT_MAX_CHARS
+        return self.every_page_readable_as_text and len(self.compact_text) >= BLANK_TEXT_MAX_CHARS
 
     @property
     def has_amount(self):
@@ -84,9 +87,14 @@ def read_pdf_facts(pdf_path, document_context=None, *, max_pages=10):
     )
     with fitz.open(pdf_path) as doc:
         pages = list(doc)[:max_pages]
-        compact_text = re.sub(r"\s+", "", "".join(page.get_text("text") or "" for page in pages))
+        page_texts = [re.sub(r"\s+", "", page.get_text("text") or "") for page in pages]
+        compact_text = "".join(page_texts)
         looks_blank = len(compact_text) < BLANK_TEXT_MAX_CHARS and all(
             _page_looks_blank(page) for page in pages
+        )
+        every_page_readable_as_text = all(
+            _page_looks_blank(page) or _page_readable_as_text(page, text)
+            for page, text in zip(pages, page_texts)
         )
         covers_all_pages = len(doc) <= max_pages
     return PdfFacts(
@@ -94,12 +102,20 @@ def read_pdf_facts(pdf_path, document_context=None, *, max_pages=10):
         looks_blank=looks_blank,
         filename=filename,
         covers_all_pages=covers_all_pages,
+        every_page_readable_as_text=every_page_readable_as_text,
     )
 
 
 def _page_looks_blank(page):
     # get_images 只列出 XObject 图片，扫描件常用的内联图片要靠 get_image_info 才看得到。
     return not page.get_image_info() and len(page.get_drawings()) <= BLANK_MAX_DRAWINGS_PER_PAGE
+
+
+def _page_readable_as_text(page, compact_text):
+    if len(compact_text) < BLANK_TEXT_MAX_CHARS:
+        return False
+    image_area = sum(fitz.Rect(info["bbox"]).get_area() for info in page.get_image_info())
+    return image_area <= TEXT_PAGE_MAX_IMAGE_SHARE * page.rect.get_area()
 
 
 def match_non_invoice_rule(facts):

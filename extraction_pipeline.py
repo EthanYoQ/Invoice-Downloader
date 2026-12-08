@@ -248,6 +248,7 @@ class ExtractionStream:
         with self._lock:
             breaker = self._breaker
         if breaker is not None:
+            item.remote_started = None
             return self._propagated(item.candidate, breaker)
         try:
             return self._pipeline._coerce_result(item.candidate, runner(item.candidate))

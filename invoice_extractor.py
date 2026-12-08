@@ -11,7 +11,6 @@ import datetime as dt
 import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from itertools import combinations
 import fitz  # PyMuPDF
 from document_types import MANUAL_REVIEW_FOLDER, get_document_type_names, normalize_document_type
 from email_body_receipts import CANONICAL_MARKER
@@ -617,7 +616,7 @@ class InvoiceExtractor:
         if any(marker not in text for marker in markers):
             return None
 
-        if not _SMALL_AMOUNT_MARKER.search(text):
+        if not _SMALL_AMOUNT_MARKER.search(re.sub(r"\s+", "", text)):
             return None
         invoice_number_match = re.search(r"发票号码[:：]\s*([0-9]{8,})", text)
         date_match = re.search(r"开票日期[:：]\s*(\d{4})年(\d{1,2})月(\d{1,2})日", text)
@@ -882,16 +881,8 @@ class InvoiceExtractor:
         text_subtotal = _SUBTOTAL_AND_TAX.search(compact_text)
         subtotal_pairs = [pair for pair in (text_subtotal.groups() if text_subtotal else None, row_subtotal) if pair]
         if text_small and len(window_amounts) > 1 and not row_small and not subtotal_pairs:
-            # 窗口里有多个数时取最大值只是猜测：没有坐标或“合计”行印证，就要求窗口里另有两个数恰好是金额和税额。
-            others = list(window_amounts)
-            others.remove(text_small)
-            subtotal_pairs = [
-                pair
-                for pair in combinations(others, 2)
-                if abs(Decimal(text_small) - Decimal(pair[0]) - Decimal(pair[1])) <= Decimal("0.01")
-            ]
-            if not subtotal_pairs:
-                return ""
+            # 窗口里有多个数时取最大值只是猜测，备注里的余额也可能凑出“金额+税额”；没有坐标或“合计”行印证就交给模型。
+            return ""
         total = text_small or row_small
         if not total:
             if any(int(count) > 1 for count in _PAGE_COUNT_DECLARATION.findall(compact_text)):

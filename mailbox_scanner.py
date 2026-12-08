@@ -315,13 +315,17 @@ class MailboxScanner:
         self._check_uidvalidity(self.mail)
 
     def _check_uidvalidity(self, mail):
-        """扫描得到的 UID 只在同一个 UIDVALIDITY 下指同一封邮件；变了就失败，不混用两代 UID。服务器没报时照旧。"""
+        """扫描得到的 UID 只在同一个 UIDVALIDITY 下指同一封邮件；变了或报过之后又缺失就失败，不混用两代 UID。
+        服务器从没报过时照旧。"""
         response = getattr(mail, "response", None)
         if response is None:
             return
         _code, data = response("UIDVALIDITY")
         value = data[0] if data else None
         if value is None:
+            if self._mailbox in self._uidvalidity:
+                self._emit("imap_uidvalidity_missing")
+                raise MailboxScanError("IMAP UIDVALIDITY missing after reconnect")
             return
         known = self._uidvalidity.setdefault(self._mailbox, value)
         if known != value:

@@ -61,11 +61,15 @@ def normalize_date(value):
 
 def infer_direct_invoice_family(url):
     parsed = urlparse(str(url or "").strip())
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
     host = (parsed.hostname or "").lower()
     path = (parsed.path or "").lower()
     if (
         parsed.scheme.lower() == "https"
-        and parsed.port == CHINATAX_DPPT_PORT
+        and port == CHINATAX_DPPT_PORT
         and host in CHINATAX_DPPT_HOSTS
         and "/kpfw/fpjfzz/v1/exportdzfpwjewm" in path
     ):
@@ -74,7 +78,7 @@ def infer_direct_invoice_family(url):
         return "bwjf_signed_invoice"
     if (
         parsed.scheme.lower() == "https"
-        and parsed.port in {None, 443}
+        and port in {None, 443}
         and host == "sdapi.fpyun.com.cn"
         and path == "/invoice/qd/download/getinvoicefile"
     ):

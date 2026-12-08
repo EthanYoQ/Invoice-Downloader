@@ -192,6 +192,38 @@ def test_candidate_dispatched_before_the_breaker_trips_does_not_call_the_model()
     assert outcomes[1].status == "quota_exhausted"
 
 
+def test_candidate_stopped_by_the_breaker_is_traced_as_not_run():
+    from extraction_pipeline import ExtractionPipeline
+
+    first, second = CandidatePipeline().collect(
+        [
+            {"filepath": f"C:/mail/{name}.pdf", "email_id": "m1", "filename": f"{name}.pdf"}
+            for name in ("a", "b")
+        ]
+    )
+    traces = {}
+
+    def remote(_candidate):
+        raise _QuotaError("quota")
+
+    pipeline = ExtractionPipeline(
+        local_parser=lambda _candidate: None,
+        remote_extractor=remote,
+        max_workers=2,
+        trace_sink=lambda row: traces.__setitem__(row["sequence"], row),
+    )
+    stream = pipeline.stream(lambda _outcome, _tag: None)
+    stream._executor = executor = _HeldExecutor()
+    stream.feed(first, 0)
+    stream.feed(second, 1)
+    executor.run_next()
+    executor.run_next()
+    stream.close()
+
+    assert traces[first.sequence]["route"] == "remote"
+    assert (traces[second.sequence]["route"], traces[second.sequence]["remote_ms"]) == ("not_run", None)
+
+
 def test_provider_links_expecting_different_invoices_are_not_merged_by_identical_bytes(tmp_path):
     from types import SimpleNamespace
 
@@ -225,6 +257,41 @@ def test_provider_links_expecting_different_invoices_are_not_merged_by_identical
                     ("https://nnfp.jss.com.cn/y", "22222222222222222222"),
                 ]
             )
+        ]
+    )
+    preflight = _preflight(Converter(), extractor=LocalOk())
+
+    outcomes = [preflight(link_a), preflight(link_b)]
+
+    assert [item.status for item in outcomes] == ["resolved", "resolved"]
+
+
+def test_same_number_links_returning_different_invoices_are_both_kept(tmp_path):
+    from types import SimpleNamespace
+
+    class Converter:
+        def process_invoice_links(self, text_content, *_args, **_kwargs):
+            path = tmp_path / f"{abs(hash(text_content))}.pdf"
+            path.write_bytes(b"%PDF-1.4\ninvoice code " + text_content.encode())
+            return [{"status": "downloaded", "pdf_path": str(path)}]
+
+    class LocalOk:
+        def probe_local_only(self, *_args, **_kwargs):
+            return SimpleNamespace(
+                status="resolved", result={"is_invoice": True}, engine="local", reason_code="LOCAL"
+            )
+
+    link_a, link_b = CandidatePipeline().collect(
+        [
+            {
+                "filepath": url,
+                "source_url": url,
+                "email_id": f"mail-{index}",
+                "is_url": True,
+                "provider_family": "nuonuo",
+                "provider_expected_fields": {"invoice_number": "12345678"},
+            }
+            for index, url in enumerate(["https://nnfp.jss.com.cn/x", "https://nnfp.jss.com.cn/y"])
         ]
     )
     preflight = _preflight(Converter(), extractor=LocalOk())
@@ -303,7 +370,8 @@ def test_open_ended_scan_logs_today_as_the_end_date(tmp_path):
     assert api._raw_date_range_display == f"2026-06-01 -> {today}"
 
 
-def test_response_arriving_while_the_page_settles_reaches_artifact_selection(tmp_path, monkeypatch):
+def _recover_on_a_page_whose_requests_land_while_settling(tmp_path, monkeypatch, first_response, follow_ups):
+    """goto 发出一个请求，响应在页面等待时到达；follow_ups[url] 是读该地址的响应时新发请求的响应。"""
     from contextlib import contextmanager
     from types import SimpleNamespace
 
@@ -311,11 +379,15 @@ def test_response_arriving_while_the_page_settles_reaches_artifact_selection(tmp
     from pdf_converter import PDFConverter
 
     converter = PDFConverter(staging_dir=str(tmp_path))
-    late_response = SimpleNamespace(url="https://fp.bwjf.cn/late.pdf", status=200, headers={})
 
     class Page:
         def __init__(self):
             self.handlers = {}
+            self.landing = []
+
+        def start_request(self, response):
+            converter._browser_inflight[id(self)] = converter._browser_inflight.get(id(self), 0) + 1
+            self.landing.append(response)
 
         def on(self, event, callback):
             self.handlers[event] = callback
@@ -324,8 +396,10 @@ def test_response_arriving_while_the_page_settles_reaches_artifact_selection(tmp
             return ""
 
         def wait_for_timeout(self, _ms):
+            landing, self.landing = self.landing, []
             converter._browser_inflight[id(self)] = 0
-            self.handlers["response"](late_response)
+            for response in landing:
+                self.handlers["response"](response)
 
         def close(self):
             return None
@@ -336,8 +410,14 @@ def test_response_arriving_while_the_page_settles_reaches_artifact_selection(tmp
     page = Page()
 
     def goto(target_page, _url):
-        converter._browser_inflight[id(target_page)] = 1
+        target_page.start_request(first_response)
         return True
+
+    def capture(response, *_args):
+        captured.append(response)
+        if response.url in follow_ups:
+            page.start_request(follow_ups[response.url])
+        return None
 
     @contextmanager
     def playwright():
@@ -363,11 +443,7 @@ def test_response_arriving_while_the_page_settles_reaches_artifact_selection(tmp
     monkeypatch.setattr(converter, "_validate_browser_response", lambda _response: None)
     monkeypatch.setattr(converter, "_browser_effective_response_url", lambda response: response.url)
     monkeypatch.setattr(converter, "_ensure_browser_page_secure", lambda _page: None)
-    monkeypatch.setattr(
-        converter,
-        "_capture_direct_invoice_response_artifact",
-        lambda response, *_args: captured.append(response) or None,
-    )
+    monkeypatch.setattr(converter, "_capture_direct_invoice_response_artifact", capture)
 
     converter._recover_direct_invoice_group(
         ["https://fp.bwjf.cn/u/abc"],
@@ -376,8 +452,34 @@ def test_response_arriving_while_the_page_settles_reaches_artifact_selection(tmp
         str(tmp_path / "1"),
         {"provider_family": "bwjf_signed_invoice"},
     )
+    return captured
+
+
+def test_response_arriving_while_the_page_settles_reaches_artifact_selection(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    late_response = SimpleNamespace(url="https://fp.bwjf.cn/late.pdf", status=200, headers={})
+
+    captured = _recover_on_a_page_whose_requests_land_while_settling(
+        tmp_path, monkeypatch, late_response, {}
+    )
 
     assert captured == [late_response]
+
+
+def test_response_to_a_request_started_while_reading_a_body_reaches_artifact_selection(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    first = SimpleNamespace(url="https://fp.bwjf.cn/view", status=200, headers={})
+    second = SimpleNamespace(url="https://fp.bwjf.cn/invoice.pdf", status=200, headers={})
+
+    captured = _recover_on_a_page_whose_requests_land_while_settling(
+        tmp_path, monkeypatch, first, {first.url: second}
+    )
+
+    assert captured == [first, second]
 
 
 def test_direct_invoice_file_is_kept_even_with_a_view_in_browser_anchor():
@@ -412,6 +514,15 @@ def test_tax_platform_direct_download_requires_https_on_the_platform_port():
     )
     assert infer_direct_invoice_family(f"http://dppt.beijing.chinatax.gov.cn:8443{path}") == ""
     assert infer_direct_invoice_family(f"https://dppt.beijing.chinatax.gov.cn{path}") == ""
+
+
+def test_link_with_a_malformed_port_has_no_platform_family():
+    from provider_direct_invoice import infer_direct_invoice_family
+
+    path = "/kpfw/fpjfzz/v1/exportDzfpwjEwm?Wjgs=PDF&Fphm=1"
+
+    assert infer_direct_invoice_family(f"https://dppt.beijing.chinatax.gov.cn:84x3{path}") == ""
+    assert infer_direct_invoice_family("https://sdapi.fpyun.com.cn:99999/invoice/qd/download/getInvoiceFile") == ""
 
 
 def test_deadline_aware_body_read_returns_a_small_gzip_body_intact():

@@ -272,3 +272,108 @@ test('artifact access is bound to the selected output root', () => {
   assert.equal(artifacts.readArtifact(artifact.artifactId, 'another-job').ok, false)
   assert.throws(() => artifacts.registerArtifact('fixture-job', outsidePath, output), /authorized output directory/)
 })
+
+test('concurrent start requests launch only one scan', async () => {
+  const { root, runtime } = temporaryRuntime()
+  const output = join(root, 'output')
+  const started = []
+  const created = []
+  const scanner = {
+    running: false,
+    get isRunning() { return this.running },
+    setProgressHandler() {},
+    startScan(request) {
+      this.running = true
+      started.push(request.jobId)
+      return new Promise(() => {})
+    },
+    stopScan() {},
+  }
+  const handler = createInvoiceRpcHandler({
+    savePath: output,
+    profileDir: join(root, 'profile'),
+    graceMs: 2_000,
+    runtime,
+    subprocess: { spawn() { throw new Error('not used') } },
+    scanner,
+    sessions: {
+      async createSession(jobId) {
+        await new Promise(resolve => setImmediate(resolve))
+        created.push(jobId)
+        return { sessionId: `session-${jobId}`, jobId }
+      },
+      fail() {},
+    },
+    credentials: { async resolve() { return null } },
+    artifacts: new ArtifactRegistry(),
+  })
+  const request = {
+    email: 'fixture@qq.com',
+    authCode: 'fixture-only',
+    dateFrom: '2026-01-01',
+    dateTo: '2026-01-01',
+    company: 'Fixture',
+    savePath: output,
+    ocrProvider: 'local',
+  }
+
+  const results = await Promise.all([
+    handler('startScan', request, new AbortController().signal),
+    handler('startScan', request, new AbortController().signal),
+  ])
+
+  assert.deepEqual(results.map(result => result.ok).sort(), [false, true])
+  assert.equal(started.length, 1)
+  assert.equal(created.length, 1)
+})
+
+test('a stop received while the scan session is being created cancels the scan before it starts', async () => {
+  const { root, runtime } = temporaryRuntime()
+  const output = join(root, 'output')
+  const started = []
+  const cancelled = []
+  let provideRpc
+  const rpcReady = new Promise(resolve => { provideRpc = resolve })
+  const rpc = createInvoiceRpcHandler({
+    savePath: output,
+    profileDir: join(root, 'profile'),
+    graceMs: 2_000,
+    runtime,
+    subprocess: { spawn() { throw new Error('not used') } },
+    scanner: {
+      isRunning: false,
+      setProgressHandler() {},
+      startScan(request) {
+        started.push(request.jobId)
+        return new Promise(() => {})
+      },
+      stopScan() {},
+    },
+    sessions: {
+      async createSession(jobId) {
+        const stop = await rpcReady
+        assert.deepEqual(await stop('stopScan', {}, new AbortController().signal), { ok: true, value: { stopped: true } })
+        return { sessionId: `session-${jobId}`, jobId }
+      },
+      cancel(jobId) { cancelled.push(jobId) },
+      fail() {},
+    },
+    credentials: { async resolve() { return null } },
+    artifacts: new ArtifactRegistry(),
+  })
+  provideRpc(rpc)
+
+  const result = await rpc('startScan', {
+    email: 'fixture@qq.com',
+    authCode: 'fixture-only',
+    dateFrom: '2026-01-01',
+    dateTo: '2026-01-01',
+    company: 'Fixture',
+    savePath: output,
+    ocrProvider: 'local',
+  }, new AbortController().signal)
+
+  assert.equal(result.ok, true)
+  assert.deepEqual(started, [])
+  assert.deepEqual(cancelled, [result.value.jobId])
+})
