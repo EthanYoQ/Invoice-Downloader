@@ -7,6 +7,7 @@ import email.utils
 import hashlib
 import html
 import json
+import os
 import re
 import shutil
 import sys
@@ -18,6 +19,10 @@ from urllib.parse import unquote, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+
+# 本人购买的票据按姓名识别；真实姓名只从环境变量读取，不写进仓库。
+PERSONAL_NAME = os.environ.get("TRUTH_PERSONAL_NAME", "张伟")
+PERSONAL_NAME_EN = os.environ.get("TRUTH_PERSONAL_NAME_EN", "Wei Zhang")
 
 
 DOC_EXTS = {".pdf", ".xml", ".ofd", ".jpg", ".jpeg", ".png"}
@@ -1170,7 +1175,7 @@ def parse_marriott_folio_pdf(path: Path) -> dict:
             invoice_date = f"20{year:02d}-{second:02d}-{first:02d}"
         else:
             invoice_date = f"20{year:02d}-{first:02d}-{second:02d}"
-    purchaser = "张伟" if "张伟" in text or "WEI ZHANG" in text.upper() else "个人"
+    purchaser = PERSONAL_NAME if PERSONAL_NAME in text or PERSONAL_NAME_EN.upper() in text.upper() else "个人"
     if not amount:
         return {}
     return {
@@ -1206,7 +1211,7 @@ def parse_foreign_invoice_pdf(path: Path) -> dict:
             "invoice_code": "",
             "invoice_date": invoice_date,
             "seller": "IT7 Networks Inc",
-            "purchaser": "Wei Zhang",
+            "purchaser": PERSONAL_NAME_EN,
             "amount": norm_amount(amount_match.group(1) if amount_match else ""),
             "truth_type": "非目标公司发票",
             "category": "非目标公司发票",
@@ -1423,7 +1428,7 @@ def parse_icloud_receipt_text(text: str) -> dict:
     order_number = label_value(text, "订单号")
     document_number = label_value(text, "文稿编号") or label_value(text, "文稿")
     amount = _first_money(re.findall(r"[￥¥]\s*([0-9]+(?:\.[0-9]{1,2})?)", text))
-    purchaser = "张伟" if "张伟" in text else "个人"
+    purchaser = PERSONAL_NAME if PERSONAL_NAME in text else "个人"
     seller = "云上艾珀（贵州）技术有限公司" if "云上艾珀" in text or "云上贵州" in text else "Apple"
     if not (invoice_date and order_number and document_number and amount):
         return {}
