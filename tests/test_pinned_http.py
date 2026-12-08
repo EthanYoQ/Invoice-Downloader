@@ -616,4 +616,6 @@ def test_runtime_requirements_install_a_urllib3_with_read1(requirements):
 
     lines = (Path(__file__).resolve().parents[1] / requirements).read_text(encoding="utf-8").splitlines()
 
-    assert "urllib3>=2.2" in lines
+    pins = [line.split("==", 1)[1] for line in lines if line.startswith("urllib3==")]
+    assert len(pins) == 1
+    assert tuple(int(part) for part in pins[0].split(".")[:2]) >= (2, 2)
