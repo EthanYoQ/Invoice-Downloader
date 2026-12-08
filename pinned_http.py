@@ -2,6 +2,7 @@ import ipaddress
 import json
 import socket
 import threading
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit, urlunsplit
 
@@ -90,6 +91,7 @@ class PinnedHttpTransport:
     # 与浏览器子资源并发取回的线程数一致，并发请求复用长连接，不必每次重新握手。
     MAX_CONNECTIONS_PER_HOST = 6
     READ_CHUNK_BYTES = 64 * 1024
+    HEADER_DEADLINE_POLL_SECONDS = 0.05
     RETRYABLE_TRANSPORT_ERRORS = (
         urllib3.exceptions.HTTPError,
         OSError,
@@ -279,6 +281,32 @@ class PinnedHttpTransport:
         return session.prepare_request(request)
 
     @classmethod
+    def _open_response(cls, manager, expired, *args, **kwargs):
+        """读超时只限单次收包，逐字节慢发的响应头能拖过截止时间。"""
+        if expired is None:
+            return manager.request(*args, **kwargs)
+        future = Future()
+
+        def run():
+            try:
+                future.set_result(manager.request(*args, **kwargs))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+        threading.Thread(target=run, name="pinned-http-headers", daemon=True).start()
+        while not future.done():
+            if expired():
+                future.add_done_callback(cls._close_abandoned_response)
+                raise PinnedDeadlineExceededError()
+            wait((future,), timeout=cls.HEADER_DEADLINE_POLL_SECONDS)
+        return future.result()
+
+    @staticmethod
+    def _close_abandoned_response(future):
+        if future.exception() is None:
+            future.result().close()
+
+    @classmethod
     def _buffer_response(cls, raw, max_response_bytes, decode_content, expired=None):
         try:
             limit = int(max_response_bytes)
@@ -379,7 +407,9 @@ class PinnedHttpTransport:
                 )
                 wire_headers = CaseInsensitiveDict(prepared.headers)
                 wire_headers["Host"] = plan.host_header
-                raw = manager.request(
+                raw = self._open_response(
+                    manager,
+                    expired,
                     prepared.method,
                     plan.transport_url,
                     body=prepared.body,

@@ -67,6 +67,7 @@ export class ScanSessionManager {
       live.set(sessionId, session)
       yield () => { live.delete(sessionId) }
     }, 'invoice-downloader scan session')
+    if (!live.has(sessionId)) throw new Error('DSH session service is unavailable')
     this.projections.set(jobId, {
       jobId,
       sessionId,
@@ -83,7 +84,8 @@ export class ScanSessionManager {
   logModelVisible(sessionId: string, event: ModelVisibleEvent): Message {
     const message = createInvoiceUserMessage(event.inputText)
     const session = this.sessions.get(sessionId)
-    session?.append('user/message', message, { surfaceOp: 'append' })
+    if (!session) throw new Error('DSH session service is unavailable')
+    session.append('user/message', message, { surfaceOp: 'append' })
     return message
   }
 

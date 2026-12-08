@@ -16,7 +16,7 @@ test('model extraction uses a prepared DSH stream and records its exact input', 
   assert.match(scanner, /new TextResponseAssembler\(\)/)
   assert.doesNotMatch(scanner, /\.stream\(\{\}\)/)
   assert.match(storage, /createInvoiceUserMessage\(/)
-  assert.match(storage, /session\?\.append\('user\/message', message, \{ surfaceOp: 'append' \}\)/)
+  assert.match(storage, /session\.append\('user\/message', message, \{ surfaceOp: 'append' \}\)/)
 })
 
 class MemorySessionData extends SessionDataService {
@@ -99,4 +99,54 @@ test('model extraction collects streamed text without importing a private DSH ru
     extractedFields: { seller: 'Fixture' },
     rawModelOutput: '{"seller":"Fixture"}',
   })
+})
+
+async function sessionHost(SessionData = MemorySessionData) {
+  const root = new Context()
+  await root.plugin(SessionStore)
+  await root.plugin(SessionData)
+  const host = Promise.withResolvers()
+  const fiber = root.plugin({
+    inject: ['sessions', 'sessionData'],
+    apply(ctx) {
+      host.resolve(ctx)
+    },
+  })
+  return { ctx: await host.promise, fiber }
+}
+
+test('text for the model is refused once the scan session is gone', async () => {
+  const { ScanSessionManager } = await import('../lib/storage.js')
+  const { ctx, fiber } = await sessionHost()
+  const manager = new ScanSessionManager()
+  manager.setContext(ctx)
+  const created = await manager.createSession('fixture-job')
+
+  await fiber.dispose()
+
+  assert.throws(() => manager.logModelVisible(created.sessionId, { inputText: 'fixture OCR text' }))
+})
+
+test('a scan session interrupted by plugin unload is not reported as created', async () => {
+  const { ScanSessionManager } = await import('../lib/storage.js')
+  const gate = Promise.withResolvers()
+  const creating = Promise.withResolvers()
+  class SlowSessionData extends MemorySessionData {
+    async createData(header, options) {
+      creating.resolve()
+      await gate.promise
+      return super.createData(header, options)
+    }
+  }
+  const { ctx, fiber } = await sessionHost(SlowSessionData)
+  const manager = new ScanSessionManager()
+  manager.setContext(ctx)
+
+  const pending = manager.createSession('fixture-job')
+  await creating.promise
+  const disposed = fiber.dispose()
+  gate.resolve()
+  await disposed
+
+  await assert.rejects(pending)
 })

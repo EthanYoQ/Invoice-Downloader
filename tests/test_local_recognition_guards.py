@@ -226,3 +226,80 @@ def test_scan_with_only_an_agency_header_goes_to_model(tmp_path, extractor):
     pdf = _write_pdf(tmp_path / "scan.pdf", [[(40, 40, "CITSGBT")]], images=True)
 
     assert extractor.probe_local_only(str(pdf)).status == "needs_remote"
+
+
+def test_cancellation_notice_followed_by_a_scanned_page_goes_to_model(tmp_path, extractor):
+    pdf = _write_pdf(tmp_path / "notice.pdf", [[(40, 40, "酒店预订取消通知：您的订单已取消，请知悉。订单号 A1")], []])
+    doc = fitz.open(pdf)
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 120, 120), False)
+    pixmap.set_rect(pixmap.irect, (200, 30, 90))
+    doc[1].insert_image(fitz.Rect(100, 500, 300, 700), pixmap=pixmap)
+    doc.saveIncr()
+    doc.close()
+
+    probe = extractor.probe_local_only(
+        str(pdf), document_context={"original_filename": "酒店预定取消通知-测试.pdf"}
+    )
+
+    assert probe.status == "needs_remote"
+
+
+def test_text_only_cancellation_notice_stays_local(tmp_path, extractor):
+    pdf = _write_pdf(tmp_path / "notice.pdf", [[(40, 40, "酒店预订取消通知：您的订单已取消，请知悉。订单号 A1")], []])
+
+    probe = extractor.probe_local_only(
+        str(pdf), document_context={"original_filename": "酒店预定取消通知-测试.pdf"}
+    )
+
+    assert probe.reason_code == "NONINVOICE_BOOKING_CANCELLATION"
+
+
+def test_remark_balances_that_sum_to_the_largest_number_are_not_taken_as_the_total(tmp_path, extractor):
+    page = _invoice_page((40, 300, "价税合计（大写）壹佰零陆圆整（小写）¥106.00 备注：账户余额1000.00，之前余额894.00"))
+    pdf = _write_pdf(tmp_path / "滴滴电子发票.pdf", [page])
+
+    assert extractor._standard_einvoice_total(extractor._extract_embedded_pdf_text(str(pdf))) == ""
+
+
+def test_small_total_label_split_across_lines_still_resolves_locally(tmp_path, extractor):
+    page = _invoice_page((40, 300, "价税合计（大写）壹佰零陆圆整（小"), (40, 315, "写）¥106.00"))
+    pdf = _write_pdf(tmp_path / "滴滴电子发票.pdf", [page])
+
+    assert extractor._try_extract_didi_invoice_from_pdf_text(str(pdf))["Amount"] == "106.00"
+
+
+def _notice_with_image(path, rect):
+    pdf = _write_pdf(path, [[(40, 40, "酒店预订取消通知：您的订单已取消，请知悉。订单号 A1")]])
+    doc = fitz.open(pdf)
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 120, 120), False)
+    pixmap.set_rect(pixmap.irect, (200, 30, 90))
+    doc[0].insert_image(rect, pixmap=pixmap)
+    doc.saveIncr()
+    doc.close()
+    return pdf
+
+
+def test_cancellation_notice_carrying_a_large_picture_goes_to_model(tmp_path, extractor):
+    pdf = _notice_with_image(tmp_path / "notice.pdf", fitz.Rect(40, 200, 555, 600))
+
+    probe = extractor.probe_local_only(
+        str(pdf), document_context={"original_filename": "酒店预定取消通知-测试.pdf"}
+    )
+
+    assert probe.status == "needs_remote"
+
+
+def test_cancellation_notice_with_a_header_logo_stays_local(tmp_path, extractor):
+    pdf = _notice_with_image(tmp_path / "notice.pdf", fitz.Rect(500, 20, 560, 50))
+
+    probe = extractor.probe_local_only(
+        str(pdf), document_context={"original_filename": "酒店预定取消通知-测试.pdf"}
+    )
+
+    assert probe.reason_code == "NONINVOICE_BOOKING_CANCELLATION"
+
+
+def test_total_detached_from_its_label_without_coordinates_goes_to_model(extractor):
+    text = "合 计\n价税合计（大写）\n（小写）\n开票人：\n¥416.18\n¥24.97\n肆佰肆拾壹圆壹角伍分\n¥441.15"
+
+    assert extractor._standard_einvoice_total(text) == ""

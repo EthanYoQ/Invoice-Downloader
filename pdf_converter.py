@@ -841,6 +841,33 @@ class PDFConverter:
         self._settle_browser_page(page)
         self._ensure_browser_page_secure(page)
 
+    def _drain_captured_responses(self, page, captured_responses, capture, artifacts, network_logs):
+        """读响应体会派发浏览器事件，期间发出的请求的响应也要等到并处理。"""
+        processed = 0
+        while True:
+            self._ensure_browser_page_accepted(page)
+            if processed == len(captured_responses):
+                return
+            while processed < len(captured_responses):
+                response_item = captured_responses[processed]
+                processed += 1
+                try:
+                    artifact = capture(response_item["response"], len(artifacts) + 1)
+                except PublicUrlPolicyError as exc:
+                    network_logs.append(self._policy_rejection_log(exc, "captured_response"))
+                    continue
+                if artifact:
+                    artifacts.append(artifact)
+                else:
+                    network_logs.append(
+                        {
+                            "kind": "network_seen",
+                            "url": response_item["url"],
+                            "status": response_item["status"],
+                            "content_type": response_item["content_type"],
+                        }
+                    )
+
     def _submit_browser_fetch(self, snapshot, validated):
         # 守护线程：挂起的子资源请求不会拖住子进程退出，结果文件写完进程就能结束。
         future = Future()
@@ -1976,32 +2003,15 @@ class PDFConverter:
                             if wrapper_detected:
                                 artifacts.extend(self._attempt_click_downloads(page, artifact_prefix))
 
-                            # 先等在途请求落地，它们的响应才会进 captured_responses。
-                            self._settle_browser_page(page)
-                            for response_item in captured_responses:
-                                try:
-                                    artifact = self._capture_response_artifact(
-                                        response_item["response"],
-                                        artifact_prefix,
-                                        len(artifacts) + 1,
-                                    )
-                                except PublicUrlPolicyError as exc:
-                                    network_logs.append(
-                                        self._policy_rejection_log(exc, "captured_response")
-                                    )
-                                    continue
-                                if artifact:
-                                    artifacts.append(artifact)
-                                else:
-                                    network_logs.append(
-                                        {
-                                            "kind": "network_seen",
-                                            "url": response_item["url"],
-                                            "status": response_item["status"],
-                                            "content_type": response_item["content_type"],
-                                        }
-                                    )
-                            self._ensure_browser_page_accepted(page)
+                            self._drain_captured_responses(
+                                page,
+                                captured_responses,
+                                lambda response, index: self._capture_response_artifact(
+                                    response, artifact_prefix, index
+                                ),
+                                artifacts,
+                                network_logs,
+                            )
                             selected_artifact, _ = self._select_baiwang_recovery_result(artifacts, expected_fields)
                             if selected_artifact:
                                 break
@@ -2274,33 +2284,15 @@ class PDFConverter:
                                 artifacts.extend(dom_artifacts)
                                 network_logs.extend(dom_logs)
 
-                            # 先等在途请求落地，它们的响应才会进 captured_responses。
-                            self._settle_browser_page(page)
-                            for response_item in captured_responses:
-                                try:
-                                    artifact = self._capture_direct_invoice_response_artifact(
-                                        response_item["response"],
-                                        artifact_prefix,
-                                        len(artifacts) + 1,
-                                        url,
-                                    )
-                                except PublicUrlPolicyError as exc:
-                                    network_logs.append(
-                                        self._policy_rejection_log(exc, "captured_response")
-                                    )
-                                    continue
-                                if artifact:
-                                    artifacts.append(artifact)
-                                else:
-                                    network_logs.append(
-                                        {
-                                            "kind": "network_seen",
-                                            "url": response_item["url"],
-                                            "status": response_item["status"],
-                                            "content_type": response_item["content_type"],
-                                        }
-                                    )
-                            self._ensure_browser_page_accepted(page)
+                            self._drain_captured_responses(
+                                page,
+                                captured_responses,
+                                lambda response, index: self._capture_direct_invoice_response_artifact(
+                                    response, artifact_prefix, index, url
+                                ),
+                                artifacts,
+                                network_logs,
+                            )
                             selected_artifact, _ = self._select_direct_invoice_recovery_result(artifacts, expected_fields)
                             if selected_artifact:
                                 break

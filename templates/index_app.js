@@ -977,9 +977,12 @@ async function startRun() {
     const settings = settingsOf(), runSettings = runSettingsOf(), sig = persistSig(), sub = { start: S.range.start, end: S.range.end, email: settings.email };
     S.starting = true; render();
     try {
-        const saved = await enqueueSave(() => persistUserSettings(settings, runSettings, S.runContext));
-        if (!saved || saved.success !== false) savedSig = sig;
-        const result = await callApi("start_processing", "", settings.save_path, runSettings.date_from, runSettings.date_to, settings.email, settings.auth_code, settings.api_key, settings.company);
+        /* 后端受理时会再存一次本次配置，启动也排进保存队列，启动期间改的配置才会在它之后落盘 */
+        const result = await enqueueSave(async () => {
+            const saved = await persistUserSettings(settings, runSettings, S.runContext);
+            if (!saved || saved.success !== false) savedSig = sig;
+            return callApi("start_processing", "", settings.save_path, runSettings.date_from, runSettings.date_to, settings.email, settings.auth_code, settings.api_key, settings.company);
+        });
         if (!result || !result.success) throw new Error((result && result.message) || "");
         S.starting = false;
         enterRun(null, sub);

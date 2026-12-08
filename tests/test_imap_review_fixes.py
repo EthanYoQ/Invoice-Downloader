@@ -159,6 +159,21 @@ def test_reconnect_to_a_mailbox_with_a_new_uidvalidity_fails_instead_of_mixing_m
     assert server.body_fetches == []
 
 
+def test_reconnect_whose_select_omits_a_known_uidvalidity_fails(tmp_path, monkeypatch, no_backoff):
+    server = Server(
+        lambda mail, _uid_set, _query: "eof" if mail.index == 0 else None,
+        uidvalidity=lambda index: b"100" if index == 0 else None,
+    )
+    fetcher = _connected_fetcher(tmp_path, monkeypatch, server)
+    handed = []
+
+    with pytest.raises(MailboxScanError):
+        fetcher.extract_attachments(UIDS, on_email=lambda email_id, _c: handed.append(email_id))
+
+    assert handed == []
+    assert server.body_fetches == []
+
+
 def test_reconnect_with_the_same_uidvalidity_resumes(tmp_path, monkeypatch, no_backoff):
     server = Server(
         lambda mail, _uid_set, _query: "eof" if mail.index == 0 else None,
@@ -367,8 +382,61 @@ def test_dsh_read_deadline_ends_the_run_without_reconnecting(tmp_path, monkeypat
     fetcher = _connected_fetcher(tmp_path, monkeypatch, server)
     state = dsh_scan._bound_fetcher_reads(fetcher, 0.05, "2026-06-01", "2026-06-13")
 
-    with pytest.raises((MailboxScanError, UnresolvedMailboxInputError)):
+    expected = {"timeout": UnresolvedMailboxInputError, "stall": MailboxScanError}[fault]
+    with pytest.raises(expected):
         fetcher.extract_attachments(UIDS)
 
     assert state["timed_out"] is True
     assert len(server.connections) == 1
+
+
+@pytest.mark.parametrize("stage", ["scan", "process"])
+def test_dsh_read_deadline_ends_the_run_as_an_imap_timeout(tmp_path, monkeypatch, no_backoff, stage):
+    from report_service import ReportService
+    from run_coordinator import RunCoordinator, RunDependencies, RunRequest
+    from run_lifecycle import RunLifecycle
+    from run_state_store import RunStateStore
+
+    dsh_scan = _dsh_scan(monkeypatch)
+    server = Server(lambda mail, _uid_set, _query: "timeout" if mail.index == 0 else None)
+    fetcher = _connected_fetcher(tmp_path, monkeypatch, server)
+
+    def read(session, *_args):
+        return session.extract_attachments(UIDS)
+
+    dependencies = RunDependencies(
+        connect=lambda _request: fetcher,
+        scan=read if stage == "scan" else (lambda *_args: ["mail"]),
+        process=read,
+        cancel_requested=lambda: False,
+        report_service=ReportService(),
+    )
+    dsh_scan._bound_run_dependencies(dependencies, 0.05, "2026-06-01", "2026-06-13")
+    lifecycle = RunLifecycle()
+    coordinator = RunCoordinator(lifecycle, RunStateStore(), dependencies)
+    request = RunRequest("deadline", "2026-06-01", "2026-06-13", str(tmp_path), "", "dsh", "dsh-ipc")
+
+    result = coordinator.run(request, handle=lifecycle.begin(request.run_id, tmp_path / "staging"))
+
+    assert result.reason_code == "IMAP_FETCH_TIMEOUT"
+
+
+def test_dsh_read_deadline_does_not_wait_out_the_reconnect_backoff(tmp_path, monkeypatch):
+    dsh_scan = _dsh_scan(monkeypatch)
+
+    def stall(mail, _uid_set, _query):
+        if mail.index > 0:
+            return None
+        deadline = time.monotonic() + 5
+        while not mail.sock.closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return "eof"
+
+    fetcher = _connected_fetcher(tmp_path, monkeypatch, Server(stall))
+    dsh_scan._bound_fetcher_reads(fetcher, 0.05, "2026-06-01", "2026-06-13")
+    started = time.monotonic()
+
+    with pytest.raises(MailboxScanError):
+        fetcher.extract_attachments(UIDS)
+
+    assert time.monotonic() - started < email_fetcher_module.IMAP_RECONNECT_BACKOFF_SECONDS

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -23,8 +24,8 @@ TERMINAL_STATES = {"completed", "failed", "cancelled", "idle"}
 
 def positive_seconds(value: str) -> float:
     seconds = float(value)
-    if seconds <= 0:
-        raise argparse.ArgumentTypeError("必须大于 0")
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("必须是大于 0 的有限数")
     return seconds
 
 
@@ -83,6 +84,7 @@ def run_timeline(api, saved: dict, args, out_dir: Path) -> int:
         return 2
 
     samples: list[dict] = []
+    stop_requested = False
     with open(out_dir / "timeline.jsonl", "w", encoding="utf-8") as timeline:
         while True:
             snapshot = api.get_progress()
@@ -103,9 +105,9 @@ def run_timeline(api, saved: dict, args, out_dir: Path) -> int:
             timeline.flush()
             if not snapshot.get("is_running") and snapshot.get("run_state") in TERMINAL_STATES and sample["t"] > 2:
                 break
-            if sample["t"] >= args.max_seconds:
+            if sample["t"] >= args.max_seconds and not stop_requested:
                 api.stop_processing()
-                break
+                stop_requested = True
             time.sleep(args.poll_seconds)
 
     results = api.get_results()
@@ -121,7 +123,7 @@ def run_timeline(api, saved: dict, args, out_dir: Path) -> int:
     }
     (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report["final_state"] == "completed" else 1
+    return 0 if report["final_state"] == "completed" and not stop_requested else 1
 
 
 if __name__ == "__main__":
