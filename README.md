@@ -339,6 +339,8 @@ flowchart TD
 
 <div align="center">
 
+如果它帮你省下了整理发票的时间，欢迎给项目点一个 [Star](https://github.com/EthanYoQ/Invoice-Downloader)，这是对开源作者最直接的支持。
+
 Made with ❤️ by **EthanYoQ / Wei Zhang**
 
 [报告问题](https://github.com/EthanYoQ/Invoice-Downloader/issues) · [智谱AI开放平台](https://open.bigmodel.cn/) · [163邮箱帮助](https://help.mail.163.com/) · [QQ邮箱帮助](https://service.mail.qq.com/detail/0/339)
