@@ -325,7 +325,7 @@ class MailboxScanner:
         if value is None:
             if self._mailbox in self._uidvalidity:
                 self._emit("imap_uidvalidity_missing")
-                raise MailboxScanError("IMAP UIDVALIDITY missing after reconnect")
+                raise MailboxScanError("IMAP UIDVALIDITY missing after it was reported")
             return
         known = self._uidvalidity.setdefault(self._mailbox, value)
         if known != value:
