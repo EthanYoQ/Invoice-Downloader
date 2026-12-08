@@ -43,7 +43,7 @@ jobs:
           c = json.loads(Path(os.environ['CONTRACT_PATH']).read_text(encoding='utf-8'))
           if c['tag'] != os.environ['RELEASE_TAG']:
               raise SystemExit('release tag differs from contract')
-          baseline = '8fe3a1147c619268b41f1480e73c4fa38d97db69'
+          baseline = '03f64f031abe292310d05c043c60e716149e63e3'
           if c['reviewed_source_revision'] != baseline:
               raise SystemExit('reviewed source differs from frozen revision')
           subprocess.run(['git', 'merge-base', '--is-ancestor', baseline, 'HEAD'], check=True)
