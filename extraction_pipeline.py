@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping
 import copy
+import threading
+import time
 
 from candidate_pipeline import DocumentCandidate, freeze_legacy_value, thaw_legacy_value
 
+
+# 远程识别线程上限。实际并发还受各 GLM 档位自己的限流器约束，遇到 429 会自动降到 1。
+REMOTE_EXTRACTION_MAX_WORKERS = 4
 
 _TERMINAL_STATUSES = frozenset(
     {
@@ -135,6 +140,235 @@ def _safe_failure(candidate: DocumentCandidate, exc: BaseException) -> Extractio
     )
 
 
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000.0, 1)
+
+
+def _route_trace(
+    outcome: ExtractionOutcome,
+    local_ms: float | None,
+    remote_started: float | None,
+    needed_remote: bool,
+) -> dict[str, Any]:
+    """每份文档走本地还是模型、用哪个引擎、各花多少毫秒，写进诊断。"""
+    payload = outcome.payload if isinstance(outcome.payload, Mapping) else {}
+    trace = payload.get("extraction_trace")
+    engine = str(trace.get("engine") or "") if isinstance(trace, Mapping) else ""
+    return {
+        "route": (
+            "remote"
+            if remote_started is not None
+            else ("not_run" if needed_remote else "local")
+        ),
+        "engine": engine,
+        "local_ms": local_ms,
+        "remote_ms": None if remote_started is None else _elapsed_ms(remote_started),
+    }
+
+
+@dataclass
+class _StreamItem:
+    candidate: DocumentCandidate
+    tag: Any
+    local_ms: float | None = None
+    remote_started: float | None = None
+    needed_remote: bool = False
+
+
+class ExtractionStream:
+    """逐个喂入候选：本地解析在喂入线程内联完成，需要模型的交给常驻远程池。
+
+    每个喂入的候选恰好产生一次 on_outcome(outcome, tag) 回调；本地结果在喂入线程上回调，
+    远程结果在工作线程上回调。额度耗尽或鉴权失败后熔断，此后需要模型的候选直接以同一终态收尾。
+    """
+
+    _BREAKER_STATUSES = frozenset({"quota_exhausted", "auth_failed"})
+
+    def __init__(
+        self,
+        pipeline: "ExtractionPipeline",
+        on_outcome: Callable[[ExtractionOutcome, Any], None],
+    ) -> None:
+        self._pipeline = pipeline
+        self._on_outcome = on_outcome
+        self._lock = threading.Lock()
+        self._settled = threading.Condition(self._lock)
+        self._queued: deque[_StreamItem] = deque()
+        self._active = 0
+        self._breaker: ExtractionOutcome | None = None
+        self._executor = ThreadPoolExecutor(
+            max_workers=REMOTE_EXTRACTION_MAX_WORKERS,
+            thread_name_prefix="invoice-extract",
+        )
+
+    def _emit(self, item: _StreamItem, outcome: ExtractionOutcome) -> None:
+        outcome = normalize_url_terminal_outcome(outcome.candidate, outcome)
+        trace_sink = self._pipeline._trace_sink
+        if trace_sink is not None:
+            try:
+                trace_sink(
+                    {
+                        "document_id": outcome.candidate.identity.document_id,
+                        "sequence": outcome.candidate.sequence,
+                        "status": outcome.status,
+                        "reason_code": outcome.reason_code,
+                        **_route_trace(
+                            outcome,
+                            item.local_ms,
+                            item.remote_started,
+                            item.needed_remote,
+                        ),
+                    }
+                )
+            except Exception:
+                pass
+        self._on_outcome(outcome, item.tag)
+
+    @staticmethod
+    def _stopped(candidate: DocumentCandidate) -> ExtractionOutcome:
+        return ExtractionOutcome(
+            candidate=candidate,
+            status="cancelled",
+            reason_code="STOP_REQUESTED",
+            message="STOP_REQUESTED",
+        )
+
+    @staticmethod
+    def _propagated(
+        candidate: DocumentCandidate, terminal: ExtractionOutcome
+    ) -> ExtractionOutcome:
+        return ExtractionOutcome(
+            candidate=candidate,
+            status=terminal.status,
+            reason_code=terminal.reason_code,
+            message=terminal.reason_code,
+        )
+
+    def _remote_outcome(self, item: _StreamItem, runner) -> ExtractionOutcome:
+        with self._lock:
+            breaker = self._breaker
+        if breaker is not None:
+            item.remote_started = None
+            return self._propagated(item.candidate, breaker)
+        try:
+            return self._pipeline._coerce_result(item.candidate, runner(item.candidate))
+        except Exception as exc:
+            return normalize_url_terminal_outcome(
+                item.candidate, _safe_failure(item.candidate, exc)
+            )
+
+    def _finish_remote(self, outcome: ExtractionOutcome) -> None:
+        with self._settled:
+            self._active -= 1
+            if outcome.status in self._BREAKER_STATUSES and self._breaker is None:
+                self._breaker = outcome
+            self._settled.notify_all()
+
+    def _settle(self, item: _StreamItem, future: Any) -> None:
+        try:
+            outcome = future.result()
+        except BaseException as exc:
+            outcome = normalize_url_terminal_outcome(
+                item.candidate, _safe_failure(item.candidate, exc)
+            )
+        self._finish_remote(outcome)
+        self._emit(item, outcome)
+        self._pump()
+
+    def _pump(self) -> None:
+        """把排队的候选派给空闲的远程槽位；熔断或停止后把排队的候选直接收尾。"""
+        while True:
+            with self._lock:
+                if not self._queued:
+                    return
+                breaker = self._breaker
+                if breaker is not None or self._pipeline._stop_requested():
+                    item = self._queued.popleft()
+                    submit = False
+                elif self._active < self._pipeline._worker_count():
+                    item = self._queued.popleft()
+                    self._active += 1
+                    submit = True
+                else:
+                    return
+            if not submit:
+                self._emit(
+                    item,
+                    self._propagated(item.candidate, breaker)
+                    if breaker is not None
+                    else self._stopped(item.candidate),
+                )
+                continue
+            item.remote_started = time.perf_counter()
+            try:
+                future = self._executor.submit(
+                    self._remote_outcome, item, self._pipeline._run_remote
+                )
+            except Exception as exc:
+                outcome = _safe_failure(item.candidate, exc)
+                self._finish_remote(outcome)
+                self._emit(item, outcome)
+                continue
+            future.add_done_callback(lambda done, item=item: self._settle(item, done))
+
+    def _wait_until_settled(self) -> None:
+        while True:
+            self._pump()
+            with self._settled:
+                if self._active == 0 and not self._queued:
+                    return
+                self._settled.wait(timeout=0.1)
+
+    def _run_exclusive(self, item: _StreamItem) -> None:
+        """不可并行的候选独占远程通道：等在途的跑完，再在喂入线程上内联执行。"""
+        self._wait_until_settled()
+        with self._lock:
+            breaker = self._breaker
+        if breaker is not None:
+            self._emit(item, self._propagated(item.candidate, breaker))
+            return
+        if self._pipeline._stop_requested():
+            self._emit(item, self._stopped(item.candidate))
+            return
+        item.remote_started = time.perf_counter()
+        with self._lock:
+            self._active += 1
+        outcome = self._remote_outcome(item, self._pipeline._remote_extractor)
+        self._finish_remote(outcome)
+        self._emit(item, outcome)
+
+    def feed(self, candidate: DocumentCandidate, tag: Any = None) -> None:
+        item = _StreamItem(candidate=candidate, tag=tag)
+        if self._pipeline._stop_requested():
+            self._emit(item, self._stopped(candidate))
+            return
+        local_started = time.perf_counter()
+        try:
+            local_result = self._pipeline._local_parser(candidate)
+        except Exception as exc:
+            item.local_ms = _elapsed_ms(local_started)
+            self._emit(item, _url_preflight_failure(candidate, exc))
+            return
+        item.local_ms = _elapsed_ms(local_started)
+        if isinstance(local_result, RemoteExtractionRequest):
+            item.candidate = local_result.candidate
+        elif isinstance(local_result, ExtractionOutcome) or local_result is not None:
+            self._emit(item, self._pipeline._coerce_result(candidate, local_result))
+            return
+        item.needed_remote = True
+        if not item.candidate.parallel_safe:
+            self._run_exclusive(item)
+            return
+        with self._lock:
+            self._queued.append(item)
+        self._pump()
+
+    def close(self) -> None:
+        """等所有已喂入的候选收尾后释放远程池。"""
+        self._wait_until_settled()
+        self._executor.shutdown(wait=True)
+
+
 class ExtractionPipeline:
     """Resolve candidates without allowing worker threads to archive or pair files."""
 
@@ -146,7 +380,6 @@ class ExtractionPipeline:
         max_workers: int = 2,
         verified_ceiling: Callable[[], int] | None = None,
         stop_requested: Callable[[], bool] | None = None,
-        progress_callback: Callable[[int, int, int], None] | None = None,
         trace_sink: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> None:
         self._local_parser = local_parser
@@ -154,17 +387,16 @@ class ExtractionPipeline:
         self._requested_workers = max(1, int(max_workers))
         self._verified_ceiling = verified_ceiling
         self._stop_requested = stop_requested or (lambda: False)
-        self._progress_callback = progress_callback
         self._trace_sink = trace_sink
 
     def _worker_count(self) -> int:
-        ceiling = 2
+        ceiling = REMOTE_EXTRACTION_MAX_WORKERS
         if self._verified_ceiling is not None:
             try:
                 ceiling = int(self._verified_ceiling())
             except (TypeError, ValueError, OverflowError):
                 ceiling = 1
-        return max(1, min(self._requested_workers, max(1, ceiling), 2))
+        return max(1, min(self._requested_workers, max(1, ceiling), REMOTE_EXTRACTION_MAX_WORKERS))
 
     @staticmethod
     def _coerce_result(candidate: DocumentCandidate, result: Any) -> ExtractionOutcome:
@@ -232,23 +464,15 @@ class ExtractionPipeline:
                 register_success(outcome.candidate)
         return outcome
 
-    def _emit_progress(self, completed: int, total: int) -> None:
-        if self._progress_callback is None:
-            return
-        percent = 100 if total == 0 else min(100, max(0, int(completed * 100 / total)))
-        try:
-            self._progress_callback(completed, total, percent)
-        except Exception:
-            return
+    def stream(
+        self, on_outcome: Callable[[ExtractionOutcome, Any], None]
+    ) -> ExtractionStream:
+        return ExtractionStream(self, on_outcome)
 
     def extract(
-        self,
-        candidates: Iterable[DocumentCandidate],
-        *,
-        progress_offset: int = 0,
-        progress_total: int | None = None,
-        _emit_progress_events: bool = True,
+        self, candidates: Iterable[DocumentCandidate]
     ) -> list[ExtractionOutcome]:
+        """把一批候选按序号喂完并等全部收尾，按喂入顺序返回结果。"""
         ordered = [
             candidate
             for _original_index, candidate in sorted(
@@ -256,177 +480,16 @@ class ExtractionPipeline:
                 key=lambda item: (item[1].sequence, item[0]),
             )
         ]
-        batch_total = len(ordered)
-        progress_offset = max(0, int(progress_offset))
-        minimum_total = progress_offset + batch_total
-        overall_total = (
-            minimum_total
-            if progress_total is None
-            else max(minimum_total, int(progress_total))
-        )
-        if _emit_progress_events:
-            self._emit_progress(progress_offset, overall_total)
         outcomes: dict[int, ExtractionOutcome] = {}
-        unresolved: list[tuple[int, DocumentCandidate]] = []
-        completed = 0
-
-        def record(ordinal: int, outcome: ExtractionOutcome) -> None:
-            nonlocal completed
-            if ordinal in outcomes:
-                return
-            outcome = normalize_url_terminal_outcome(outcome.candidate, outcome)
-            outcomes[ordinal] = outcome
-            completed += 1
-            if self._trace_sink is not None:
-                try:
-                    self._trace_sink(
-                        {
-                            "document_id": outcome.candidate.identity.document_id,
-                            "sequence": outcome.candidate.sequence,
-                            "status": outcome.status,
-                            "reason_code": outcome.reason_code,
-                        }
-                    )
-                except Exception:
-                    pass
-            if _emit_progress_events:
-                self._emit_progress(progress_offset + completed, overall_total)
-
-        def stopped(candidate: DocumentCandidate) -> ExtractionOutcome:
-            return ExtractionOutcome(
-                candidate=candidate,
-                status="cancelled",
-                reason_code="STOP_REQUESTED",
-                message="STOP_REQUESTED",
-            )
-
-        def propagate_terminal(
-            candidate: DocumentCandidate, terminal: ExtractionOutcome
-        ) -> ExtractionOutcome:
-            return ExtractionOutcome(
-                candidate=candidate,
-                status=terminal.status,
-                reason_code=terminal.reason_code,
-                message=terminal.reason_code,
-            )
-
-        for ordinal, candidate in enumerate(ordered):
-            if self._stop_requested():
-                record(ordinal, stopped(candidate))
-                continue
-            try:
-                local_result = self._local_parser(candidate)
-            except Exception as exc:
-                record(ordinal, _url_preflight_failure(candidate, exc))
-                continue
-            if isinstance(local_result, RemoteExtractionRequest):
-                unresolved.append((ordinal, local_result.candidate))
-            elif isinstance(local_result, ExtractionOutcome) or local_result is not None:
-                record(ordinal, self._coerce_result(candidate, local_result))
-            else:
-                unresolved.append((ordinal, candidate))
-
-        if self._stop_requested():
-            for ordinal, candidate in unresolved:
-                record(ordinal, stopped(candidate))
-            unresolved = []
-
-        breaker: ExtractionOutcome | None = None
-        position = 0
-        while position < len(unresolved):
-            if breaker is not None:
-                for ordinal, candidate in unresolved[position:]:
-                    record(ordinal, propagate_terminal(candidate, breaker))
-                break
-
-            ordinal, candidate = unresolved[position]
-            if not candidate.parallel_safe:
-                if self._stop_requested():
-                    outcome = stopped(candidate)
-                else:
-                    try:
-                        outcome = self._coerce_result(
-                            candidate, self._remote_extractor(candidate)
-                        )
-                    except Exception as exc:
-                        outcome = normalize_url_terminal_outcome(
-                            candidate, _safe_failure(candidate, exc)
-                        )
-                record(ordinal, outcome)
-                if outcome.status in {"quota_exhausted", "auth_failed"}:
-                    breaker = outcome
-                position += 1
-                continue
-
-            segment: list[tuple[int, DocumentCandidate]] = []
-            while position < len(unresolved) and unresolved[position][1].parallel_safe:
-                segment.append(unresolved[position])
-                position += 1
-
-            queued = deque(segment)
-            with ThreadPoolExecutor(
-                max_workers=self._worker_count(), thread_name_prefix="invoice-extract"
-            ) as executor:
-                active: dict[Future[Any], tuple[int, DocumentCandidate]] = {}
-
-                def fill_slots() -> None:
-                    while queued and len(active) < self._worker_count() and breaker is None:
-                        item_ordinal, item_candidate = queued.popleft()
-                        if self._stop_requested():
-                            record(item_ordinal, stopped(item_candidate))
-                            continue
-                        try:
-                            future = executor.submit(self._run_remote, item_candidate)
-                        except Exception as exc:
-                            record(item_ordinal, _safe_failure(item_candidate, exc))
-                            continue
-                        active[future] = (item_ordinal, item_candidate)
-
-                fill_slots()
-                while active:
-                    finished, _pending = wait(tuple(active), return_when=FIRST_COMPLETED)
-                    for future in sorted(
-                        finished, key=lambda item: active[item][0]
-                    ):
-                        item_ordinal, item_candidate = active.pop(future)
-                        try:
-                            outcome = self._coerce_result(
-                                item_candidate, future.result()
-                            )
-                        except Exception as exc:
-                            outcome = normalize_url_terminal_outcome(
-                                item_candidate, _safe_failure(item_candidate, exc)
-                            )
-                        record(item_ordinal, outcome)
-                        if outcome.status in {"quota_exhausted", "auth_failed"}:
-                            breaker = outcome
-                    if breaker is not None:
-                        while queued:
-                            item_ordinal, item_candidate = queued.popleft()
-                            record(
-                                item_ordinal,
-                                propagate_terminal(item_candidate, breaker),
-                            )
-                        for future, (item_ordinal, item_candidate) in tuple(active.items()):
-                            if future.cancel():
-                                active.pop(future)
-                                record(
-                                    item_ordinal,
-                                    propagate_terminal(item_candidate, breaker),
-                                )
-                    else:
-                        fill_slots()
-
-        final: list[ExtractionOutcome] = []
-        for ordinal, candidate in enumerate(ordered):
-            outcome = outcomes.get(ordinal)
-            if outcome is None:
-                outcome = ExtractionOutcome.unresolved(
-                    candidate, "MISSING_TERMINAL_OUTCOME", "MISSING_TERMINAL_OUTCOME"
-                )
-                record(ordinal, outcome)
-            final.append(outcome)
-        return final
+        stream = self.stream(
+            lambda outcome, ordinal: outcomes.__setitem__(ordinal, outcome)
+        )
+        try:
+            for ordinal, candidate in enumerate(ordered):
+                stream.feed(candidate, ordinal)
+        finally:
+            stream.close()
+        return [outcomes[ordinal] for ordinal in range(len(ordered))]
 
     def retry_current_run_failures(
         self, candidates: Iterable[DocumentCandidate]
@@ -475,7 +538,7 @@ class SharedRuntimeRemoteExtractor:
             int(getattr(profile, "max_concurrency", 1) or 1)
             for profile in profiles.values()
         ]
-        return max(1, min(2, max(ceilings, default=1)))
+        return max(1, min(REMOTE_EXTRACTION_MAX_WORKERS, max(ceilings, default=1)))
 
     def __call__(self, candidate: DocumentCandidate) -> ExtractionOutcome:
         with self.sidecar_lock:

@@ -2,6 +2,7 @@ import ipaddress
 import json
 import socket
 import threading
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit, urlunsplit
 
@@ -80,9 +81,17 @@ class PinnedResponseTooLargeError(PinnedHttpError):
         super().__init__("response exceeds configured size limit")
 
 
+class PinnedDeadlineExceededError(PinnedHttpError):
+    def __init__(self):
+        super().__init__("request deadline exceeded")
+
+
 class PinnedHttpTransport:
     DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+    # 与浏览器子资源并发取回的线程数一致，并发请求复用长连接，不必每次重新握手。
+    MAX_CONNECTIONS_PER_HOST = 6
     READ_CHUNK_BYTES = 64 * 1024
+    HEADER_DEADLINE_POLL_SECONDS = 0.05
     RETRYABLE_TRANSPORT_ERRORS = (
         urllib3.exceptions.HTTPError,
         OSError,
@@ -221,7 +230,7 @@ class PinnedHttpTransport:
             if manager is not None:
                 return manager
 
-            kwargs = {"num_pools": 4}
+            kwargs = {"num_pools": 4, "maxsize": self.MAX_CONNECTIONS_PER_HOST}
             if source_address:
                 kwargs["source_address"] = (source_address, 0)
             if urlsplit(plan.original_url).scheme.lower() == "https":
@@ -272,7 +281,33 @@ class PinnedHttpTransport:
         return session.prepare_request(request)
 
     @classmethod
-    def _buffer_response(cls, raw, max_response_bytes, decode_content):
+    def _open_response(cls, manager, expired, *args, **kwargs):
+        """读超时只限单次收包，逐字节慢发的响应头能拖过截止时间。"""
+        if expired is None:
+            return manager.request(*args, **kwargs)
+        future = Future()
+
+        def run():
+            try:
+                future.set_result(manager.request(*args, **kwargs))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+        threading.Thread(target=run, name="pinned-http-headers", daemon=True).start()
+        while not future.done():
+            if expired():
+                future.add_done_callback(cls._close_abandoned_response)
+                raise PinnedDeadlineExceededError()
+            wait((future,), timeout=cls.HEADER_DEADLINE_POLL_SECONDS)
+        return future.result()
+
+    @staticmethod
+    def _close_abandoned_response(future):
+        if future.exception() is None:
+            future.result().close()
+
+    @classmethod
+    def _buffer_response(cls, raw, max_response_bytes, decode_content, expired=None):
         try:
             limit = int(max_response_bytes)
         except (TypeError, ValueError) as exc:
@@ -291,11 +326,15 @@ class PinnedHttpTransport:
 
         buffer = bytearray()
         total = 0
+        # read() 要凑满整块才返回，慢速滴灌时截止时间检查不到；有截止时间就改用 read1。
+        read = raw.read if expired is None else raw.read1
         while True:
             read_size = min(cls.READ_CHUNK_BYTES, limit - total + 1)
-            chunk = raw.read(read_size, decode_content=decode_content)
+            chunk = read(read_size, decode_content=decode_content)
             if not chunk:
                 break
+            if expired is not None and expired():
+                raise PinnedDeadlineExceededError()
             total += len(chunk)
             if total > limit:
                 raise PinnedResponseTooLargeError()
@@ -331,6 +370,7 @@ class PinnedHttpTransport:
         max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES,
         read_body=True,
         allow_direct_source_fallback=False,
+        expired=None,
         _source_address=None,
     ):
         prepared = self._prepare_request(
@@ -352,6 +392,8 @@ class PinnedHttpTransport:
             addresses = addresses[:1]
 
         for selected_ip in addresses:
+            if expired is not None and expired():
+                raise PinnedDeadlineExceededError()
             raw = None
             body_consumed = False
             try:
@@ -365,7 +407,9 @@ class PinnedHttpTransport:
                 )
                 wire_headers = CaseInsensitiveDict(prepared.headers)
                 wire_headers["Host"] = plan.host_header
-                raw = manager.request(
+                raw = self._open_response(
+                    manager,
+                    expired,
                     prepared.method,
                     plan.transport_url,
                     body=prepared.body,
@@ -384,6 +428,7 @@ class PinnedHttpTransport:
                         raw,
                         max_response_bytes=max_response_bytes,
                         decode_content=decode_content,
+                        expired=expired,
                     )
                     body_consumed = True
                 else:
@@ -435,6 +480,7 @@ class PinnedHttpTransport:
                         max_response_bytes=max_response_bytes,
                         read_body=read_body,
                         allow_direct_source_fallback=False,
+                        expired=expired,
                         _source_address=source_address,
                     )
                 except PinnedHttpConnectionError:

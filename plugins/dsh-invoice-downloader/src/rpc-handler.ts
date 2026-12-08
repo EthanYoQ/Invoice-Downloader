@@ -41,6 +41,8 @@ export function createInvoiceRpcHandler(
   context: InvoiceRpcContext,
 ): (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<RpcResult> {
   let installation: Promise<RpcResult> | null = null
+  let scanStarting = false
+  let stoppedWhileStarting = false
 
   return async (endpoint, payload, signal) => {
     try {
@@ -63,8 +65,16 @@ export function createInvoiceRpcHandler(
         case 'saveSettings':
           return await saveSettings(context, payload)
         case 'startScan':
-          return await startScan(context, payload)
+          if (scanStarting) return badRequest('已有扫描正在进行。')
+          scanStarting = true
+          stoppedWhileStarting = false
+          try {
+            return await startScan(context, payload, () => stoppedWhileStarting)
+          } finally {
+            scanStarting = false
+          }
         case 'stopScan':
+          stoppedWhileStarting = scanStarting
           context.scanner.stopScan()
           return ok({ stopped: true })
         case 'getScanStatus':
@@ -220,7 +230,11 @@ async function saveSettings(context: InvoiceRpcContext, payload: unknown): Promi
   })
 }
 
-async function startScan(context: InvoiceRpcContext, payload: unknown): Promise<RpcResult> {
+async function startScan(
+  context: InvoiceRpcContext,
+  payload: unknown,
+  stopRequested: () => boolean,
+): Promise<RpcResult> {
   if (context.scanner.isRunning) return badRequest('已有扫描正在进行。')
   if (!getRuntimeStatus(context.runtime).installed) return badRequest('请先安装本地引擎。')
   const request = asObject(payload)
@@ -241,7 +255,11 @@ async function startScan(context: InvoiceRpcContext, payload: unknown): Promise<
   if (!authCode) return badRequest('请填写并保存 IMAP 授权码。')
 
   const jobId = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  const session = context.sessions.createSession(jobId)
+  const session = await context.sessions.createSession(jobId)
+  if (stopRequested()) {
+    context.sessions.cancel(jobId)
+    return ok({ jobId })
+  }
   context.scanner.setProgressHandler(progress => context.sessions.recordProgress(jobId, progress.event))
   const scanRequest: ScanRequest = {
     jobId,

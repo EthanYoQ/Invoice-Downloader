@@ -38,9 +38,12 @@ from provider_direct_invoice import (
     is_direct_invoice_family_url,
 )
 from pinned_http import PinnedHttpTransport
+from url_classifier import DIRECT_FILE, NOISE, PLATFORM, classify_url
 from url_security import PublicUrlPolicy
 from url_trace_sanitizer import sanitize_url_for_log, stable_hash
+from email_channel import server_date_search_supported
 from mailbox_scanner import MailboxScanError, MailboxScanner, UnresolvedMailboxInputError
+from run_progress import Phase
 try:
     from pyzbar.pyzbar import decode
 except ImportError:
@@ -51,6 +54,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 STAGING_PATH_BUDGET = 240
 STAGING_COLLISION_ATTEMPTS = 100
 IMAP_TIMEOUT_SECONDS = 30
+# 断线重连前的等待；停止请求会打断等待。
+IMAP_RECONNECT_BACKOFF_SECONDS = 2.0
 
 
 def _utf16_units(value):
@@ -320,6 +325,12 @@ DEFINITE_NOISE_HOST_PATH_PREFIX_RULES = {
     "i-mkt.jd.com": (
         ("/subscribe/index", "B_DEFINITE_NOISE_JD_SUBSCRIPTION_PAGE"),
     ),
+}
+# 链接分流结果到预筛动作的映射。wrapper 与 unknown 不在表里：有链接级提示才进入轻量探测。
+URL_HOST_CLASS_ROUTES = {
+    NOISE: ("retain_only", "B_URL_NOISE_HOST_RETAINED"),
+    PLATFORM: ("main_chain", "B_LINK_PLATFORM_HOST"),
+    DIRECT_FILE: ("main_chain", "B_LINK_DIRECT_FILE"),
 }
 BILLING_HINT_KEYWORDS = (
     "invoice",
@@ -669,14 +680,9 @@ def _has_link_hint(text, keywords):
     return any(keyword in sample for keyword in keywords)
 
 
-def _combined_link_hint_text(url, anchor_text="", *, sender_addr="", subject="", body_text=""):
-    return " ".join([
-        str(url or "").lower(),
-        str(anchor_text or "").lower(),
-        str(sender_addr or "").lower(),
-        str(subject or "").lower(),
-        str(body_text or "").lower(),
-    ])
+def _has_email_level_hint(*, sender_addr="", subject="", body_text=""):
+    sample = " ".join([str(sender_addr or ""), str(subject or ""), str(body_text or "")])
+    return _has_link_hint(sample, DOCUMENT_LINK_HINTS) or _has_link_hint(sample, BILLING_HINT_KEYWORDS)
 
 
 def _augment_link_decision(decision, url, anchor_text, *, sender_addr="", subject="", body_text=""):
@@ -1086,19 +1092,17 @@ def _build_link_candidate_decision(url, anchor_text="", *, tier, sender_addr="",
     if path_ext in {'.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.css', '.js'}:
         strong_signals.append("decorative_asset_link")
 
-    combined_hint = _combined_link_hint_text(
-        url,
-        anchor_text,
-        sender_addr=sender_addr,
-        subject=subject,
-        body_text=body_text,
-    )
-    has_document_hint = _has_link_hint(combined_hint, DOCUMENT_LINK_HINTS)
-    has_billing_hint = _has_link_hint(combined_hint, BILLING_HINT_KEYWORDS)
-    if not has_document_hint:
+    verdict = classify_url(url, anchor_text, sender_addr)
+    if not verdict.link_hint:
         weak_signals.append("missing_link_keywords")
-    if not has_billing_hint:
-        weak_signals.append("missing_billing_hints")
+    if _has_email_level_hint(sender_addr=sender_addr, subject=subject, body_text=body_text):
+        weak_signals.append("email_level_document_hint")
+    if tier in {1, 2, 3}:
+        weak_signals.append(f"email_tier_{tier}")
+    triage_fields = {
+        "url_host_class": verdict.host_class,
+        "url_triage_rule": verdict.rule,
+    }
 
     if extreme_signal or len(set(strong_signals)) >= 2:
         reason_code = "A_EXTREME_NEGATIVE_SIGNAL" if extreme_signal else "A_TWO_STRONG_NEGATIVE_SIGNALS"
@@ -1122,6 +1126,7 @@ def _build_link_candidate_decision(url, anchor_text="", *, tier, sender_addr="",
             strong_signals=[f"{provider_family}_provider_family"],
             weak_signals=weak_signals,
             link_group_key=build_link_group_key(url),
+            **triage_fields,
         ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
 
     if provider_family == "baiwang":
@@ -1140,6 +1145,7 @@ def _build_link_candidate_decision(url, anchor_text="", *, tier, sender_addr="",
                 strong_signals=["baiwang_provider_family"],
                 weak_signals=weak_signals,
                 link_group_key=build_link_group_key(url),
+                **triage_fields,
             ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
         return _augment_link_decision(_apply_shadow_noise_metadata(_make_candidate_decision(
             "B",
@@ -1149,53 +1155,27 @@ def _build_link_candidate_decision(url, anchor_text="", *, tier, sender_addr="",
             strong_signals=["baiwang_provider_family"],
             weak_signals=weak_signals + ["missing_strong_baiwang_download_signal"],
             link_group_key=build_link_group_key(url),
+            **triage_fields,
         ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
 
-    if has_document_hint:
-        return _augment_link_decision(_apply_shadow_noise_metadata(_make_candidate_decision(
-            "B",
-            "main_chain",
-            "B_LINK_DOCUMENT_HINT",
-            "url",
-            strong_signals=strong_signals,
-            weak_signals=weak_signals,
-            link_group_key=build_link_group_key(url),
-        ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
-
-    if has_billing_hint:
-        return _augment_link_decision(_apply_shadow_noise_metadata(_make_candidate_decision(
-            "B",
-            "main_chain",
-            "B_LINK_BILLING_HINT",
-            "url",
-            strong_signals=strong_signals,
-            weak_signals=weak_signals,
-            link_group_key=build_link_group_key(url),
-        ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
-
-    if tier in {1, 2, 3}:
-        return _augment_link_decision(_apply_shadow_noise_metadata(_make_candidate_decision(
-            "B",
-            "main_chain",
-            "B_LINK_TIER_CONFIDENCE",
-            "url",
-            strong_signals=strong_signals,
-            weak_signals=weak_signals,
-            link_group_key=build_link_group_key(url),
-        ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
-
+    action, reason_code = URL_HOST_CLASS_ROUTES.get(verdict.host_class) or (
+        ("main_chain", "B_LINK_DOCUMENT_HINT")
+        if verdict.link_hint
+        else ("retain_only", "B_NON_PROVIDER_LOW_CONFIDENCE_URL_RETAINED")
+    )
     return _augment_link_decision(_apply_shadow_noise_metadata(_make_candidate_decision(
         "B",
-        "retain_only",
-        "B_NON_PROVIDER_LOW_CONFIDENCE_URL_RETAINED",
+        action,
+        reason_code,
         "url",
         strong_signals=strong_signals,
         weak_signals=weak_signals,
         link_group_key=build_link_group_key(url),
+        **triage_fields,
     ), shadow_noise_page_type, shadow_noise_reason), url, anchor_text, sender_addr=sender_addr, subject=subject, body_text=body_text)
 
 class EmailFetcher:
-    def __init__(self, email_address, auth_code, imap_server="imap.qq.com", imap_port=993, staging_dir="staging", monitoring_dir=None, progress_callback=None):
+    def __init__(self, email_address, auth_code, imap_server="imap.qq.com", imap_port=993, staging_dir="staging", monitoring_dir=None, progress_callback=None, phase_progress=None):
         self.email_address = email_address
         self.auth_code = auth_code
         self.imap_server = imap_server
@@ -1203,7 +1183,11 @@ class EmailFetcher:
         self.staging_dir = os.path.abspath(staging_dir)
         self.monitoring_dir = os.path.abspath(monitoring_dir) if monitoring_dir else ""
         self.progress_callback = progress_callback
+        self.phase_progress = phase_progress
         self.mail = None
+        self._scanner = None
+        self._deferred_date_window = ("", None, None, frozenset())
+        self.date_rejected_after_download = 0
         self._abort_requested = False
         self.certificate_error = False
         self.timeout_error = False
@@ -1214,6 +1198,13 @@ class EmailFetcher:
         if callable(self.progress_callback):
             try:
                 self.progress_callback(str(message or ""))
+            except Exception:
+                pass
+
+    def _report_phase(self, phase, done, total):
+        if callable(self.phase_progress):
+            try:
+                self.phase_progress(phase, done, total)
             except Exception:
                 pass
 
@@ -1357,10 +1348,35 @@ class EmailFetcher:
         )
 
     def _mailbox_scanner(self):
-        return MailboxScanner(
-            self.mail,
-            diagnostic_callback=self._emit_mailbox_scan_diagnostic,
-        )
+        # 同一个扫描器记着选中的邮箱和它的 UIDVALIDITY，逐封重试与后续批次都靠它重连到同一个邮箱。
+        if self._scanner is None:
+            self._scanner = MailboxScanner(
+                self.mail,
+                diagnostic_callback=self._emit_mailbox_scan_diagnostic,
+                progress_callback=lambda done, total: self._report_phase(Phase.SCAN, done, total),
+                reconnect=self._reconnect,
+            )
+        self._scanner.mail = self.mail
+        return self._scanner
+
+    def _reconnect(self, mailbox):
+        """给 MailboxScanner 用：换一条新连接并重新选中邮箱。已要求停止时返回 None。"""
+        if self._abort_requested:
+            return None
+        self.disconnect()
+        deadline = time.monotonic() + IMAP_RECONNECT_BACKOFF_SECONDS
+        while not self._abort_requested and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if self._abort_requested:
+            return None
+        if not self.connect():
+            if self._abort_requested:
+                return None
+            raise ConnectionError("IMAP reconnect failed") from self.connection_error
+        status, _ = self.mail.select(mailbox, readonly=True)
+        if not MailboxScanner.is_ok_status(status):
+            raise ConnectionError("IMAP SELECT after reconnect failed")
+        return self.mail
 
     def connect(self):
         self.certificate_error = False
@@ -1450,7 +1466,12 @@ class EmailFetcher:
                     pass
                 logging.error("Error during logout: %s", type(e).__name__)
 
-    def fetch_emails_by_date(self, since_date, before_date=None, mailbox="INBOX"):
+    def fetch_emails_by_date(self, since_date, before_date=None, mailbox="INBOX", *, defer_interior_dates=False):
+        """返回按北京时间邮件日期落在窗口内的 UID。
+
+        defer_interior_dates 只给随后调用 extract_attachments 的调用方用：INTERNALDATE 离窗口边界足够远的
+        邮件不提前取 Date 头，extract_attachments 下载后按同一口径补判，窗口外的不进入后续流程。
+        """
         if not self.mail:
             logging.error("Not connected to IMAP server.")
             return []
@@ -1470,11 +1491,23 @@ class EmailFetcher:
         before = to_date(before_date, "before_date")
         self._emit_progress("正在读取邮箱 UID 并进行本地日期过滤。")
         try:
-            refs = self._mailbox_scanner().scan(since, before, mailbox=mailbox)
+            refs = self._mailbox_scanner().scan(
+                since,
+                before,
+                mailbox=mailbox,
+                server_date_search=server_date_search_supported(self.imap_server),
+                defer_interior_dates=defer_interior_dates,
+            )
         except MailboxScanError:
             self.abort()
             self.disconnect()
             raise
+        self._deferred_date_window = (
+            mailbox,
+            since,
+            before,
+            frozenset(ref.uid for ref in refs if ref.date_deferred),
+        )
         email_ids = [ref.uid for ref in refs]
         logging.info("Local UID date filter retained %s emails.", len(email_ids))
         self._emit_progress(f"本地日期过滤完成，最终保留 {len(email_ids)} 封邮件。")
@@ -1844,8 +1877,12 @@ class EmailFetcher:
 
         return results
 
-    def extract_attachments(self, email_ids, mailbox="INBOX"):
-        """1.3 Extract direct file attachments via 4-tier funnel filtering"""
+    def extract_attachments(self, email_ids, mailbox="INBOX", on_email=None):
+        """1.3 Extract direct file attachments via 4-tier funnel filtering
+
+        on_email(email_id, candidates) 在每封邮件处理完时调用一次，候选是这封邮件产出的附件与链接；
+        被跳过或读取失败的邮件也会以空列表调用，调用方据此按邮件推进后续处理。
+        """
         if not self.mail:
             return []
 
@@ -1854,6 +1891,10 @@ class EmailFetcher:
         results = []
         ordered_email_ids = MailboxScanner.normalize_uids(email_ids)
         unresolved_email_ids = []
+        window_mailbox, window_since, window_before, deferred_uids = self._deferred_date_window
+        if window_mailbox != mailbox:
+            deferred_uids = frozenset()
+        self.date_rejected_after_download = 0
 
         def stage_candidate_file(base_dir, filename, payload):
             return _stage_candidate_file(base_dir, filename, payload)
@@ -1880,7 +1921,7 @@ class EmailFetcher:
 
         batch_total = max(1, (len(ordered_email_ids) + scanner.body_batch_size - 1) // scanner.body_batch_size)
         for batch_index, message_batch in enumerate(
-            scanner.iter_message_batches(ordered_email_ids), start=1
+            scanner.iter_message_batches(ordered_email_ids, by_parts=True), start=1
         ):
             chunk = list(message_batch.requested_uids)
             prefetched_messages = dict(message_batch.messages)
@@ -1888,6 +1929,7 @@ class EmailFetcher:
 
             for e_id in chunk:
                 email_id_str = self._safe_email_id(e_id)
+                email_result_start = len(results)
                 email_diag = {
                     "email_id": email_id_str,
                     "sender": "",
@@ -1930,7 +1972,7 @@ class EmailFetcher:
                         if attempt_index == 0 and e_id in prefetched_messages:
                             raw_message_bytes = prefetched_messages[e_id]
                             fetch_attempt = {
-                                "mode": "UID_BATCH_RFC822",
+                                "mode": "UID_BATCH_PARTS" if e_id in message_batch.partial_uids else "UID_BATCH_RFC822",
                                 "status": "OK",
                                 "has_tuple_payload": True,
                                 "raw_bytes_len": len(raw_message_bytes),
@@ -1985,6 +2027,12 @@ class EmailFetcher:
                         continue
 
                     msg = selected_msg
+                    if e_id in deferred_uids and not MailboxScanner.message_in_window(
+                        MailboxScanner.parse_date_header(msg.get("Date")), window_since, window_before
+                    ):
+                        email_diag["terminal_status"] = "outside_date_window_after_download"
+                        self.date_rejected_after_download += 1
+                        continue
                     subject = email_diag["subject"]
                     sender = email_diag["sender"]
                     _, sender_addr = email.utils.parseaddr(sender)
@@ -2483,6 +2531,8 @@ class EmailFetcher:
                             "url_path": decision.get("url_path", ""),
                             "provider_family": decision.get("provider_family", ""),
                             "provider_expected_fields": decision.get("provider_expected_fields", {}),
+                            "url_host_class": decision.get("url_host_class", ""),
+                            "url_triage_rule": decision.get("url_triage_rule", ""),
                         }
                         provider_group_state = provider_groups.get(provider_group_key, {})
                         if provider_group_key:
@@ -2556,6 +2606,8 @@ class EmailFetcher:
                     attachment_info = None
                     processed_attachment = None
                     payload = None
+                    if on_email is not None:
+                        on_email(email_id_str, results[email_result_start:])
 
             time.sleep(EMAIL_FETCH_LOOP_PAUSE_SECONDS)
             prefetched_messages.clear()

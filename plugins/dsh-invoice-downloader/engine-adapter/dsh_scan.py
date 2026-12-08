@@ -51,7 +51,8 @@ def _bound_imap_reads(
     timeout_seconds: float,
     date_from: str,
     date_to: str,
-) -> dict[str, bool]:
+    state: dict[str, bool],
+) -> None:
     """Bound IMAP reads and replace all-mail search with a server-narrowed candidate window."""
     mail = getattr(fetcher, "mail", None)
     socket_handle = getattr(mail, "sock", None)
@@ -64,7 +65,6 @@ def _bound_imap_reads(
     except OSError as exc:
         raise ImapFetchTimeout("IMAP read timeout cannot be configured") from exc
 
-    state = {"timed_out": False}
     search_start, search_end = _server_search_window(date_from, date_to)
 
     def close_on_deadline() -> None:
@@ -103,7 +103,75 @@ def _bound_imap_reads(
             deadline.cancel()
 
     mail.uid = bounded_uid
+
+
+def _bound_fetcher_reads(
+    fetcher: Any,
+    timeout_seconds: float,
+    date_from: str,
+    date_to: str,
+) -> dict[str, bool]:
+    """Bound reads on the current connection and on every reconnect the engine opens.
+
+    A read that outlives the deadline ends the scan instead of reconnecting.
+    """
+    state = {"timed_out": False}
+    _bound_imap_reads(fetcher, timeout_seconds, date_from, date_to, state)
+    connect = fetcher.connect
+
+    def bounded_connect() -> bool:
+        if state["timed_out"]:
+            raise ImapFetchTimeout("IMAP read timed out")
+        if not connect():
+            return False
+        _bound_imap_reads(fetcher, timeout_seconds, date_from, date_to, state)
+        return True
+
+    reconnect = fetcher._reconnect
+
+    def bounded_reconnect(mailbox: str) -> Any:
+        if state["timed_out"]:
+            raise ImapFetchTimeout("IMAP read timed out")
+        return reconnect(mailbox)
+
+    fetcher.connect = bounded_connect
+    fetcher._reconnect = bounded_reconnect
     return state
+
+
+def _bound_run_dependencies(
+    dependencies: Any,
+    timeout_seconds: float,
+    date_from: str,
+    date_to: str,
+) -> None:
+    """The scanner and the attachment fetcher wrap a deadline stop in their own errors."""
+    connect = dependencies.connect
+    imap_state: dict[str, bool] | None = None
+
+    def bounded_connect(run_request: Any) -> Any:
+        nonlocal imap_state
+        fetcher = connect(run_request)
+        imap_state = _bound_fetcher_reads(fetcher, timeout_seconds, date_from, date_to)
+        return fetcher
+
+    def ending_on_timeout(stage: Any) -> Any:
+        def run(*args: Any) -> Any:
+            try:
+                result = stage(*args)
+            except Exception as exc:
+                if imap_state is not None and imap_state["timed_out"]:
+                    raise ImapFetchTimeout("IMAP read timed out") from exc
+                raise
+            if imap_state is not None and imap_state["timed_out"]:
+                raise ImapFetchTimeout("IMAP read timed out")
+            return result
+
+        return run
+
+    dependencies.connect = bounded_connect
+    dependencies.scan = ending_on_timeout(dependencies.scan)
+    dependencies.process = ending_on_timeout(dependencies.process)
 
 
 class DshRecognitionExtractor(InvoiceExtractor):
@@ -246,29 +314,7 @@ def run_scan(*, config: dict[str, Any], recognition_chain: Any) -> dict[str, int
         auth_code=auth_code,
         api_key="dsh-managed",
     )
-    connect = dependencies.connect
-    scan = dependencies.scan
-    imap_state: dict[str, bool] | None = None
-
-    def bounded_connect(run_request: RunRequest) -> Any:
-        nonlocal imap_state
-        fetcher = connect(run_request)
-        imap_state = _bound_imap_reads(
-            fetcher,
-            imap_fetch_timeout_seconds,
-            date_from,
-            date_to,
-        )
-        return fetcher
-
-    def bounded_scan(fetcher: Any, run_request: RunRequest) -> Any:
-        result = scan(fetcher, run_request)
-        if imap_state is not None and imap_state["timed_out"]:
-            raise ImapFetchTimeout("IMAP read timed out")
-        return result
-
-    dependencies.connect = bounded_connect
-    dependencies.scan = bounded_scan
+    _bound_run_dependencies(dependencies, imap_fetch_timeout_seconds, date_from, date_to)
     result = RunCoordinator(lifecycle, app._run_state_store, dependencies).run(
         request, handle=handle
     )

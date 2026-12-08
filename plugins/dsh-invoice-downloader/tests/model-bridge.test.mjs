@@ -2,6 +2,10 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { checkSessionLog } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 
 const scanner = readFileSync(join(import.meta.dirname, '..', 'src', 'invoice-scanner.ts'), 'utf8')
 const storage = readFileSync(join(import.meta.dirname, '..', 'src', 'storage.ts'), 'utf8')
@@ -12,32 +16,54 @@ test('model extraction uses a prepared DSH stream and records its exact input', 
   assert.match(scanner, /new TextResponseAssembler\(\)/)
   assert.doesNotMatch(scanner, /\.stream\(\{\}\)/)
   assert.match(storage, /createInvoiceUserMessage\(/)
-  assert.match(storage, /session\?\.append\('user\/message', message, \{ surfaceOp: 'append' \}\)/)
+  assert.match(storage, /session\.append\('user\/message', message, \{ surfaceOp: 'append' \}\)/)
 })
 
-test('model-visible scan text uses the DSH user-message wire fields without a private runtime import', async () => {
+class MemorySessionData extends SessionDataService {
+  createData(header, options) {
+    return Promise.resolve(new ArraySessionData(
+      checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot'),
+    ))
+  }
+
+  open(id) {
+    return Promise.reject(new Error(`no stored session ${id}`))
+  }
+}
+
+test('each scan publishes a live DSH session that records the exact model-visible text', async () => {
   const { ScanSessionManager } = await import('../lib/storage.js')
-  const appended = []
-  const manager = new ScanSessionManager()
-  manager.setContext({
-    sessions: {
-      create(id) {
-        return {
-          id,
-          append(type, message, options) { appended.push({ type, message, options }) },
-        }
-      },
+  const root = new Context()
+  await root.plugin(SessionStore)
+  await root.plugin(MemorySessionData)
+  const host = Promise.withResolvers()
+  const fiber = root.plugin({
+    inject: ['sessions', 'sessionData'],
+    apply(ctx) {
+      host.resolve(ctx)
     },
   })
-  const created = manager.createSession('fixture-job')
+  const ctx = await host.promise
+  const announced = []
+  ctx.on('session/created', session => announced.push(session.id))
+
+  const manager = new ScanSessionManager()
+  manager.setContext(ctx)
+  const created = await manager.createSession('fixture-job')
   const message = manager.logModelVisible(created.sessionId, { inputText: 'fixture OCR text' })
+
   assert.equal(message.role, 'user')
   assert.equal(message.source.kind, 'plugin')
   assert.equal(message.source.plugin, 'invoice-downloader')
   assert.deepEqual(message.content, [{ type: 'text', text: 'fixture OCR text' }])
-  assert.equal(appended.length, 1)
-  assert.equal(appended[0].type, 'user/message')
-  assert.deepEqual(appended[0].options, { surfaceOp: 'append' })
+  assert.deepEqual(announced, [created.sessionId])
+  const session = ctx.sessions.get(created.sessionId)
+  const events = await session.readonlyView().readEvents()
+  assert.deepEqual(events.map(event => event.type), ['user/message'])
+  assert.equal(events[0].data.content[0].text, 'fixture OCR text')
+
+  await fiber.dispose()
+  assert.equal(root.sessions.get(created.sessionId), undefined)
 })
 
 test('model extraction collects streamed text without importing a private DSH runtime package', async () => {
@@ -73,4 +99,54 @@ test('model extraction collects streamed text without importing a private DSH ru
     extractedFields: { seller: 'Fixture' },
     rawModelOutput: '{"seller":"Fixture"}',
   })
+})
+
+async function sessionHost(SessionData = MemorySessionData) {
+  const root = new Context()
+  await root.plugin(SessionStore)
+  await root.plugin(SessionData)
+  const host = Promise.withResolvers()
+  const fiber = root.plugin({
+    inject: ['sessions', 'sessionData'],
+    apply(ctx) {
+      host.resolve(ctx)
+    },
+  })
+  return { ctx: await host.promise, fiber }
+}
+
+test('text for the model is refused once the scan session is gone', async () => {
+  const { ScanSessionManager } = await import('../lib/storage.js')
+  const { ctx, fiber } = await sessionHost()
+  const manager = new ScanSessionManager()
+  manager.setContext(ctx)
+  const created = await manager.createSession('fixture-job')
+
+  await fiber.dispose()
+
+  assert.throws(() => manager.logModelVisible(created.sessionId, { inputText: 'fixture OCR text' }))
+})
+
+test('a scan session interrupted by plugin unload is not reported as created', async () => {
+  const { ScanSessionManager } = await import('../lib/storage.js')
+  const gate = Promise.withResolvers()
+  const creating = Promise.withResolvers()
+  class SlowSessionData extends MemorySessionData {
+    async createData(header, options) {
+      creating.resolve()
+      await gate.promise
+      return super.createData(header, options)
+    }
+  }
+  const { ctx, fiber } = await sessionHost(SlowSessionData)
+  const manager = new ScanSessionManager()
+  manager.setContext(ctx)
+
+  const pending = manager.createSession('fixture-job')
+  await creating.promise
+  const disposed = fiber.dispose()
+  gate.resolve()
+  await disposed
+
+  await assert.rejects(pending)
 })

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from app_api import InvoiceAppAPI
+from mailbox_scanner import MailboxScanner
 
 
 def run_reserved_worker(api, *args, **kwargs):
@@ -63,7 +64,7 @@ def test_blocked_cleanup_keeps_run_finalizing_and_rejects_second_run(tmp_path):
     assert handle.state is RunState.FINALIZING
     assert lifecycle.can_begin is False
     with pytest.raises(RuntimeError, match="finalizing"):
-        handle.advance(RunState.ARCHIVING)
+        handle.advance(RunState.PROCESSING)
     assert handle.state is RunState.FINALIZING
     with pytest.raises(RuntimeError, match="already active"):
         lifecycle.begin("run-2", tmp_path / "run-2")
@@ -162,12 +163,12 @@ def test_advance_validation_and_mutation_are_atomic_under_interleaving(tmp_path)
     scanning.start()
     assert released_once.wait(1)
 
-    handle.advance(RunState.EXTRACTING)
+    handle.advance(RunState.PROCESSING)
     resume_scanning.set()
     scanning.join(1)
 
     assert not scanning.is_alive()
-    assert handle.state is RunState.EXTRACTING
+    assert handle.state is RunState.PROCESSING
 
 
 def test_snapshot_preserves_primary_and_ordered_finalizer_failures(tmp_path):
@@ -866,7 +867,7 @@ def test_unresolved_mailbox_input_reaches_one_failed_terminal_after_readable_wor
         def fetch_emails_by_date(self, **kwargs):
             return [b"1", b"2"]
 
-        def extract_attachments(self, _email_ids):
+        def extract_attachments(self, _email_ids, on_email=None):
             (self.staging_dir / "readable-preserved.pdf").write_bytes(b"readable")
             raise UnresolvedMailboxInputError([b"2"])
 
@@ -1011,7 +1012,7 @@ def test_stop_only_converts_this_runs_imap_abort_to_cancelled(
     assert disconnects == [True]
 
 
-@pytest.mark.parametrize("failure", ["imap_abort", "tls_eof", "tls_zero_return"])
+@pytest.mark.parametrize("failure", ["imap_abort", "tls_eof", "tls_zero_return", "read_timeout"])
 @pytest.mark.parametrize("phase", ["prefetch", "retry"])
 @pytest.mark.parametrize("stop_requested", [False, True])
 def test_real_imap_fetch_disconnect_reaches_run_terminal(
@@ -1035,6 +1036,8 @@ def test_real_imap_fetch_disconnect_reaches_run_terminal(
 
         def uid(self, command, uid_set, query):
             assert command == "FETCH"
+            if query == MailboxScanner.SIZE_QUERY:
+                return "OK", []
             fetch_calls.append((uid_set, query))
             if phase == "retry" and len(fetch_calls) == 1:
                 return "OK", [b"malformed payload"]
@@ -1044,6 +1047,8 @@ def test_real_imap_fetch_disconnect_reaches_run_terminal(
                 raise imaplib.IMAP4.abort("connection closed")
             if failure == "tls_eof":
                 raise ssl.SSLEOFError(ssl.SSL_ERROR_EOF, "TLS connection closed")
+            if failure == "read_timeout":
+                raise TimeoutError("The read operation timed out")
             raise ssl.SSLZeroReturnError(ssl.SSL_ERROR_ZERO_RETURN, "TLS connection closed")
 
     class WorkerFetcher(EmailFetcher):
@@ -1061,6 +1066,7 @@ def test_real_imap_fetch_disconnect_reaches_run_terminal(
             disconnects.append(True)
 
     monkeypatch.setattr(email_fetcher_module, "EmailFetcher", WorkerFetcher)
+    monkeypatch.setattr(email_fetcher_module, "IMAP_RECONNECT_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(api, "_start_truth_audit_async", lambda *args: None)
     monkeypatch.setattr(
         api, "_safe_emit_run_state_event",
@@ -1082,8 +1088,10 @@ def test_real_imap_fetch_disconnect_reaches_run_terminal(
     assert api.run_state == expected_state
     assert api._run_state_store.terminal_reason == expected_reason
     assert terminal_events == [expected_state]
-    assert disconnects == [True]
-    assert len(fetch_calls) == (2 if phase == "retry" else 1)
+    reconnects = 0 if stop_requested else MailboxScanner.MAX_RECONNECTS
+    assert disconnects == [True] * (1 + reconnects)
+    assert len(fetch_calls) == (2 if phase == "retry" else 1) + reconnects
+    assert set(fetch_calls) == {(b"1", MailboxScanner.MESSAGE_QUERY)}
 
 
 def test_actual_post_fetch_processing_exception_reaches_unresolved_failed_terminal(
@@ -1226,7 +1234,7 @@ def test_worker_paths_finalize_before_one_terminal_event(
                 api._stop_requested = True
             return [] if mode in {"cancel", "zero"} else [b"1"]
 
-        def extract_attachments(self, email_ids):
+        def extract_attachments(self, email_ids, on_email=None):
             return []
 
         def disconnect(self):
@@ -1292,7 +1300,7 @@ def test_processing_loop_internal_exception_reaches_worker_failed_terminal_once(
         def fetch_emails_by_date(self, **kwargs):
             return [b"1"]
 
-        def extract_attachments(self, email_ids):
+        def extract_attachments(self, email_ids, on_email=None):
             api._is_running = False
             api.logs = RaisingLogList(api.logs)
             return [

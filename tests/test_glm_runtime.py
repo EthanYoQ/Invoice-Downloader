@@ -105,7 +105,7 @@ def test_default_registry_is_immutable_and_preserves_current_models():
         profiles["text"].name = "glm-4.6v-flashx"
 
 
-@pytest.mark.parametrize("configured", [3, 16, 10**400])
+@pytest.mark.parametrize("configured", [5, 16, 10**400])
 def test_unverified_local_limits_cannot_exceed_production_default(configured):
     default_profiles = _runtime_symbols()["default_profiles"]
     profiles = default_profiles(
@@ -118,10 +118,18 @@ def test_unverified_local_limits_cannot_exceed_production_default(configured):
         }
     )
 
-    assert profiles["text"].max_concurrency == 2
+    assert profiles["text"].max_concurrency == 4
     assert profiles["ocr"].max_concurrency == 2
     assert profiles["text"].name == "glm-4-flash"
     assert profiles["vision_quality"].name == "glm-4.5v"
+
+
+def test_local_limits_can_still_lower_the_text_ceiling():
+    profiles = _runtime_symbols()["default_profiles"](
+        {"glm_profile_limits": {"text": 1}}
+    )
+
+    assert profiles["text"].max_concurrency == 1
 
 
 def test_limiter_allows_two_entries_and_releases_waiter_without_deadlock():
@@ -232,7 +240,7 @@ def test_rate_limit_is_profile_local_and_success_restoration_is_cautious():
     assert runtime.limiters["text"].current_limit == 2
     for _ in range(20):
         runtime.limiters["text"].record_success()
-    assert runtime.limiters["text"].current_limit == 2
+    assert runtime.limiters["text"].current_limit == runtime.profiles["text"].max_concurrency == 4
 
 
 @pytest.mark.parametrize("code", [1305, 1312])
@@ -249,7 +257,7 @@ def test_overload_codes_retry_without_being_misclassified_as_concurrency(code):
     )
 
     assert runtime.request("text", {}, lambda body: body["value"]) == 7
-    assert runtime.limiters["text"].current_limit == 2
+    assert runtime.limiters["text"].current_limit == runtime.profiles["text"].max_concurrency == 4
     assert delays == [pytest.approx(2.125)]
 
 
@@ -309,7 +317,7 @@ def test_auth_quota_and_entitlement_failures_do_not_retry_or_reduce_concurrency(
 
     assert caught.value.http_status == status
     assert len(session.calls) == 1
-    assert runtime.limiters["text"].current_limit == 2
+    assert runtime.limiters["text"].current_limit == runtime.profiles["text"].max_concurrency == 4
     assert runtime.limiters["text"].active == 0
 
 
@@ -341,7 +349,7 @@ def test_text_and_vision_keep_legacy_retry_count_before_pipeline_fallback(profil
         runtime.request(profile_name, {}, lambda body: body)
 
     assert len(session.calls) == 3
-    assert runtime.limiters[profile_name].current_limit == 2
+    assert runtime.limiters[profile_name].current_limit == runtime.profiles[profile_name].max_concurrency
 
 
 def test_transient_transport_parser_and_5xx_failures_never_leak_permits():
@@ -837,7 +845,7 @@ def test_connection_uses_text_runtime_and_keeps_success_shape(monkeypatch):
 
     result = api.test_connection("", "", "valid-local-key")
 
-    assert result == {"success": True, "message": "连接成功 - 智谱 GLM 服务已就绪"}
+    assert result == {"success": True, "code": "ok", "message": "连接成功 - 智谱 GLM 服务已就绪"}
     assert captured["request"][0] == "text"
     assert captured["request"][2]["attempts"] == 1
     assert captured["request"][2]["timeout_seconds"] == 15
@@ -845,18 +853,18 @@ def test_connection_uses_text_runtime_and_keeps_success_shape(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("http_status", "business_code", "reason", "message"),
+    ("http_status", "business_code", "reason", "code", "message"),
     [
-        (401, None, "http_error", "连接失败 - API Key 鉴权未通过或无效"),
-        (402, None, "http_error", "连接失败 - GLM API 额度已耗尽，请充值或更换 API Key"),
-        (429, None, "rate_limited", "连接失败 - 触发限流，请求并发过高"),
-        (200, 1302, "rate_limited", "连接失败 - 触发限流，请求并发过高"),
-        (None, None, "timeout", "API连接失败 - 请求超时，请检查您的网络连接"),
-        (None, None, "connection_error", "API连接失败 - 无法连接到智谱 API 服务器"),
+        (401, None, "http_error", "unauthorized", "连接失败 - API Key 鉴权未通过或无效"),
+        (402, None, "http_error", "quota", "连接失败 - GLM API 额度已耗尽，请充值或更换 API Key"),
+        (429, None, "rate_limited", "rate_limited", "连接失败 - 触发限流，请求并发过高"),
+        (200, 1302, "rate_limited", "rate_limited", "连接失败 - 触发限流，请求并发过高"),
+        (None, None, "timeout", "timeout", "API连接失败 - 请求超时，请检查您的网络连接"),
+        (None, None, "connection_error", "connection", "API连接失败 - 无法连接到智谱 API 服务器"),
     ],
 )
 def test_connection_maps_sanitized_runtime_failures(
-    monkeypatch, http_status, business_code, reason, message
+    monkeypatch, http_status, business_code, reason, code, message
 ):
     symbols = _runtime_symbols()
 
@@ -875,6 +883,7 @@ def test_connection_maps_sanitized_runtime_failures(
     monkeypatch.setattr(app_api, "GlmRuntime", Runtime)
     assert InvoiceAppAPI().test_connection("", "", "valid-local-key") == {
         "success": False,
+        "code": code,
         "message": message,
     }
 
@@ -895,7 +904,7 @@ def test_connection_does_not_echo_unexpected_runtime_exception(monkeypatch):
     monkeypatch.setattr(app_api, "GlmRuntime", Runtime)
     result = InvoiceAppAPI().test_connection("", "", "valid-local-key")
 
-    assert result == {"success": False, "message": "网络或API未知异常: GLM 请求失败"}
+    assert result == {"success": False, "code": "unknown", "message": "网络或API未知异常: GLM 请求失败"}
     assert secret not in repr(result)
 
 
