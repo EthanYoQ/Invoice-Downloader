@@ -66,6 +66,26 @@ class AppArchiveAdapter:
     ) -> None:
         import time
 
+        from non_invoice_rules import NON_INVOICE_RULE_CODES
+
+        if outcome.reason_code in NON_INVOICE_RULE_CODES:
+            self.api.error_invoices.append(
+                {
+                    "id": f"inv_non_invoice_{time.time()}_{outcome.candidate.sequence}",
+                    "document_id": outcome.candidate.identity.document_id,
+                    "date": "---",
+                    "amount": "---",
+                    "category": "非发票留档",
+                    "merchant": "规则判定非发票",
+                    "path": path,
+                    "name": os.path.basename(path),
+                    "sColor": "bg-slate-400",
+                    "status": "非发票留档",
+                    "reason": outcome.reason_code,
+                    "rColor": "text-slate-600 border-slate-200 bg-slate-50",
+                }
+            )
+            return
         is_manual = outcome.status == "manual_review"
         self.api.stats["errors"] = int(self.api.stats.get("errors", 0)) + 1
         self.api.error_invoices.append(
@@ -347,6 +367,20 @@ class AppArchiveAdapter:
             )
             if outcome.status == "retained":
                 self._append_prefilter_error_state(outcome, path)
+            if outcome.reason_code == "NONINVOICE_BOOKING_CANCELLATION":
+                # 知会本身不是发票，但被取消的那笔预订仍要撮合出来送复核，避免按已取消的住宿报销。
+                registry = getattr(self.api, "_cwt_cancellation_registry", None)
+                if registry is None:
+                    registry = []
+                    self.api._cwt_cancellation_registry = registry
+                # 暂存名可能被截断，撮合要读发件人给的原始附件名。
+                registry.append(
+                    {
+                        "file_name": metadata.get("original_filename")
+                        or os.path.basename(source_path),
+                        "manual_check_path": path,
+                    }
+                )
             if outcome.status == "quota_exhausted":
                 self.api._mark_quota_exhausted("GLM API 额度不足")
             return ArchiveDecision(path=path, status="unresolved")
@@ -445,7 +479,8 @@ class AppArchiveAdapter:
                 self.api._cwt_cancellation_registry = registry
             registry.append(
                 {
-                    "file_name": os.path.basename(source_path),
+                    "file_name": metadata.get("original_filename")
+                    or os.path.basename(source_path),
                     "manual_check_path": path,
                 }
             )

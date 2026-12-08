@@ -11,3 +11,4 @@ pywebview==6.1
 pyzbar==0.1.9
 requests==2.32.5
 tenacity==9.1.4
+urllib3==2.8.0

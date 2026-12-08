@@ -447,11 +447,9 @@ def test_manual_review_copy_outcome_survives_desktop_finalizer(tmp_path, monkeyp
     fetcher = SimpleNamespace(disconnect=lambda: None)
     deps.connect = lambda _request: fetcher
     deps.scan = lambda *_args: ["mail"]
-    deps.candidate = lambda *_args: [candidate]
-    deps.extract = lambda *_args: [outcome]
-    deps.archive = lambda outcomes, _request: ArchiveService(
+    deps.process = lambda *_args: ArchiveService(
         archive_operation=adapter.archive_operation
-    ).archive(outcomes, output)
+    ).archive([outcome], output)
     if failure == "copy2":
         monkeypatch.setattr(shutil, "copy2", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("copy failed")))
     elif failure != "success":
@@ -714,7 +712,7 @@ def test_pair_rename_updates_results_export_and_business_filename(
         })
         originals.append(str(source))
 
-    report = session.archive([])
+    report = session.run()
     try:
         assert report.can_complete
         final_paths = {row["document_id"]: row["archive_target"] for row in trace.iter_records()}

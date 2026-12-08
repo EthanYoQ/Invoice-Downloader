@@ -62,7 +62,7 @@ class ModelProfile:
 DEFAULT_PROFILES = MappingProxyType(
     {
         "ocr": ModelProfile("glm-ocr", LAYOUT_ENDPOINT, 2, 90, "vision_quality"),
-        "text": ModelProfile("glm-4-flash", CHAT_ENDPOINT, 2, 60, "vision_quality"),
+        "text": ModelProfile("glm-4-flash", CHAT_ENDPOINT, 4, 60, "vision_quality"),
         "vision_quality": ModelProfile("glm-4.5v", CHAT_ENDPOINT, 2, 120, None),
     }
 )

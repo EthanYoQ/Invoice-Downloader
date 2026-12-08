@@ -16,9 +16,17 @@ from document_types import MANUAL_REVIEW_FOLDER, get_document_type_names, normal
 from email_body_receipts import CANONICAL_MARKER
 from glm_runtime import GlmRuntime
 from invoice_domain import DocumentIdentity, InvoiceRecord
+from non_invoice_rules import match_non_invoice_rule, read_pdf_facts
 from provider_direct_invoice import parse_direct_invoice_xml_fields
+from rail_ticket import parse_rail_ticket
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# 多页发票的价税合计常在最后一页，本地解析读全部页面，只为异常长的文档设上限。
+LOCAL_TEXT_MAX_PAGES = 10
+_PAGE_COUNT_DECLARATION = re.compile(r"共(\d+)页")
+_SMALL_AMOUNT_MARKER = re.compile(r"[（(]小写[）)]")
+_SUBTOTAL_AND_TAX = re.compile(r"(?<!价税)合计¥?(-?\d+\.\d{2})¥?(-?\d+\.\d{2})")
 
 
 @dataclass(frozen=True)
@@ -149,7 +157,7 @@ class InvoiceExtractor:
             logging.error(f"Failed to convert PDF to base64 images: {pdf_path}, Error: {e}")
             return None
 
-    def _extract_embedded_pdf_text(self, pdf_path, max_pages=2):
+    def _extract_embedded_pdf_text(self, pdf_path, max_pages=LOCAL_TEXT_MAX_PAGES):
         if not pdf_path or not os.path.exists(pdf_path):
             return ""
         try:
@@ -232,7 +240,7 @@ class InvoiceExtractor:
         return ""
 
     def _try_extract_foreign_invoice_from_pdf_text(self, pdf_path):
-        text = self._extract_embedded_pdf_text(pdf_path, max_pages=2)
+        text = self._extract_embedded_pdf_text(pdf_path)
         if not text or "Invoice #" not in text or "Invoice Date:" not in text:
             return None
 
@@ -450,7 +458,7 @@ class InvoiceExtractor:
         if not str(pdf_path).lower().endswith(".pdf"):
             return None
 
-        text = self._extract_embedded_pdf_text(pdf_path, max_pages=2).replace("\xa0", " ")
+        text = self._extract_embedded_pdf_text(pdf_path).replace("\xa0", " ")
         if not text:
             return None
         compact_text = re.sub(r"\s+", "", text)
@@ -593,13 +601,8 @@ class InvoiceExtractor:
         if "滴滴电子发票" not in os.path.basename(pdf_path):
             return None
 
-        try:
-            with fitz.open(pdf_path) as doc:
-                if len(doc) < 1:
-                    return None
-                text = (doc.load_page(0).get_text("text") or "").replace("\xa0", " ")
-        except Exception as e:
-            logging.warning(f"Local Didi PDF fallback failed to read text: {e}")
+        text = self._extract_embedded_pdf_text(pdf_path).replace("\xa0", " ")
+        if not text:
             return None
 
         markers = [
@@ -613,12 +616,14 @@ class InvoiceExtractor:
         if any(marker not in text for marker in markers):
             return None
 
+        if not _SMALL_AMOUNT_MARKER.search(re.sub(r"\s+", "", text)):
+            return None
         invoice_number_match = re.search(r"发票号码[:：]\s*([0-9]{8,})", text)
         date_match = re.search(r"开票日期[:：]\s*(\d{4})年(\d{1,2})月(\d{1,2})日", text)
-        amount_match = re.search(r"（小写）\s*¥?\s*([0-9]+\.[0-9]{2})", text)
+        amount_value = self._standard_einvoice_total(text, pdf_path)
         name_matches = re.findall(r"名称[:：]\s*([^\n]+)", text)
 
-        if not invoice_number_match or not date_match or not amount_match or len(name_matches) < 2:
+        if not invoice_number_match or not date_match or not amount_value or len(name_matches) < 2:
             return None
 
         purchaser = name_matches[0].strip()
@@ -633,7 +638,7 @@ class InvoiceExtractor:
             "Date": date_value,
             "Purchaser": purchaser,
             "Seller": "滴滴出行",
-            "Amount": amount_match.group(1),
+            "Amount": amount_value,
             "InvoiceCode": "",
             "InvoiceNumber": invoice_number_match.group(1),
             "Type": "打车",
@@ -648,7 +653,7 @@ class InvoiceExtractor:
             return None
         if not str(pdf_path).lower().endswith(".pdf"):
             return None
-        text = normalize_ocr_compat_text(self._extract_embedded_pdf_text(pdf_path, max_pages=2)).replace("\xa0", " ")
+        text = normalize_ocr_compat_text(self._extract_embedded_pdf_text(pdf_path)).replace("\xa0", " ")
         if not text or "行程单" not in text:
             return None
         compact = re.sub(r"\s+", "", text)
@@ -691,7 +696,7 @@ class InvoiceExtractor:
         if not str(pdf_path).lower().endswith(".pdf"):
             return None
 
-        text = normalize_ocr_compat_text(self._extract_embedded_pdf_text(pdf_path, max_pages=2)).replace("\xa0", " ")
+        text = normalize_ocr_compat_text(self._extract_embedded_pdf_text(pdf_path)).replace("\xa0", " ")
         if not text:
             return None
         if "电子发票" not in text or "发票号码" not in text or "开票日期" not in text:
@@ -699,12 +704,8 @@ class InvoiceExtractor:
 
         invoice_number_match = re.search(r"发票号码[:：]?\s*([0-9]{8,})", text)
         date_match = re.search(r"开票日期[:：]?\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日", text)
-        amount_match = (
-            re.search(r"价税合计(?:（小写）|\(小写\))?[:：]?\s*[¥￥]?\s*([0-9]+\.[0-9]{2})", text)
-            or re.search(r"（小写）\s*[¥￥]?\s*([0-9]+\.[0-9]{2})", text)
-            or re.search(r"¥\s*([0-9]+\.[0-9]{2})", text)
-        )
-        if not invoice_number_match or not date_match or not amount_match:
+        amount_value = self._standard_einvoice_total(text, pdf_path)
+        if not invoice_number_match or not date_match or not amount_value:
             return None
 
         compact_text = re.sub(r"\s+", "", text)
@@ -748,7 +749,6 @@ class InvoiceExtractor:
             return None
 
         date_value = f"{date_match.group(1)}{int(date_match.group(2)):02d}{int(date_match.group(3)):02d}"
-        amount_value = amount_match.group(1)
         invoice_code_match = re.search(r"发票代码[:：]?\s*([0-9]{8,})", text)
 
         return {
@@ -854,18 +854,95 @@ class InvoiceExtractor:
                 return first_company[1], second_company[1]
         return None
 
-    def _extract_standard_invoice_total_amount(self, text, compact_lines):
-        normalized_text = normalize_ocr_compat_text(text)
-        small_marker = "（小写）"
-        marker_index = normalized_text.find(small_marker)
-        if marker_index >= 0:
-            small_window = normalized_text[marker_index + len(small_marker): marker_index + len(small_marker) + 160]
-            small_amounts = []
-            for match in re.finditer(r"[¥￥]?\s*([0-9]+\.[0-9]{2})\s*[¥￥]?", small_window):
-                small_amounts.append(match.group(1))
-            if small_amounts:
-                return max(small_amounts, key=lambda value: abs(float(value)))
+    def _standard_einvoice_total(self, text, pdf_path=None):
+        """价税合计取最后一处“（小写）”的金额，并与“合计”行的金额加税额交叉校验。
 
+        金额同时从线性文本和票面坐标两处读取。两处结果互相矛盾、与“合计”行对不上，
+        或文档声明多页却找不到“（小写）”时，返回空字符串，由调用方退回模型。
+        找不到“合计”行（例如免税票的税额是星号）时无法校验，沿用取到的金额。
+        """
+        normalized_text = normalize_ocr_compat_text(text)
+        compact_text = re.sub(r"\s+", "", normalized_text)
+        text_small = ""
+        window_amounts = []
+        markers = list(_SMALL_AMOUNT_MARKER.finditer(compact_text))
+        if markers:
+            # 有的版式在“（小写）”之后先输出金额和税额，再输出价税合计，所以取窗口里绝对值最大的数。
+            window = compact_text[markers[-1].end(): markers[-1].end() + 80]
+            window_amounts = [
+                value.replace(",", "")
+                for value in re.findall(r"-?\d{1,3}(?:,\d{3})+\.\d{2}|-?\d+\.\d{2}", window)
+            ]
+            if window_amounts:
+                text_small = max(window_amounts, key=lambda value: abs(Decimal(value)))
+        row_small, row_subtotal = self._einvoice_amount_rows(pdf_path)
+        if text_small and row_small and Decimal(text_small) != Decimal(row_small):
+            return ""
+        text_subtotal = _SUBTOTAL_AND_TAX.search(compact_text)
+        subtotal_pairs = [pair for pair in (text_subtotal.groups() if text_subtotal else None, row_subtotal) if pair]
+        if text_small and len(window_amounts) > 1 and not row_small and not subtotal_pairs:
+            # 窗口里有多个数时取最大值只是猜测，备注里的余额也可能凑出“金额+税额”；没有坐标或“合计”行印证就交给模型。
+            return ""
+        total = text_small or row_small
+        if not total:
+            if any(int(count) > 1 for count in _PAGE_COUNT_DECLARATION.findall(compact_text)):
+                return ""
+            compact_lines = [re.sub(r"\s+", "", line) for line in normalized_text.splitlines()]
+            total = self._largest_yuan_amount(normalized_text, [line for line in compact_lines if line])
+            if not total:
+                return ""
+        for pair in subtotal_pairs:
+            if abs(Decimal(total) - Decimal(pair[0]) - Decimal(pair[1])) > Decimal("0.01"):
+                return ""
+        return total
+
+    @staticmethod
+    def _einvoice_amount_rows(pdf_path):
+        """按坐标读“（小写）”行和“合计”行的金额，返回 (价税合计, (金额, 税额))，读不到的部分为 None。
+
+        全电发票的文本层常把标签和数值分开输出，只有按同一行对齐才能确定哪个数属于哪一栏。
+        """
+        if not pdf_path or not str(pdf_path).lower().endswith(".pdf"):
+            return None, None
+        small = subtotal = None
+        try:
+            with fitz.open(pdf_path) as doc:
+                for page in list(doc)[:LOCAL_TEXT_MAX_PAGES]:
+                    lines = []
+                    for block in page.get_text("dict").get("blocks", []):
+                        for line in block.get("lines", []):
+                            value = "".join(span.get("text", "") for span in line.get("spans", []))
+                            value = re.sub(r"\s+", "", normalize_ocr_compat_text(value))
+                            lines.append((value, line["bbox"]))
+
+                    def amounts_right_of(label_box):
+                        middle = (label_box[1] + label_box[3]) / 2
+                        found = []
+                        for value, box in lines:
+                            if box[0] < label_box[2] - 1 or abs((box[1] + box[3]) / 2 - middle) > 4:
+                                continue
+                            match = re.fullmatch(r"¥?(-?\d+\.\d{2})", value)
+                            if match:
+                                found.append((box[0], match.group(1)))
+                        return [amount for _x, amount in sorted(found)]
+
+                    for value, box in lines:
+                        marker = _SMALL_AMOUNT_MARKER.search(value)
+                        if marker and "大写" not in value:
+                            inline = re.match(r"¥?(-?\d+\.\d{2})", value[marker.end():])
+                            amounts = [inline.group(1)] if inline else amounts_right_of(box)
+                            if amounts:
+                                small = amounts[0]
+                        if value in {"合计", "合"}:
+                            amounts = amounts_right_of(box)
+                            if len(amounts) == 2:
+                                subtotal = (amounts[0], amounts[1])
+        except Exception:
+            return None, None
+        return small, subtotal
+
+    @staticmethod
+    def _largest_yuan_amount(normalized_text, compact_lines):
         amount_values = []
         for match in re.finditer(r"[¥￥]\s*([0-9]+\.[0-9]{2})", normalized_text):
             amount_values.append(match.group(1))
@@ -889,7 +966,7 @@ class InvoiceExtractor:
         if not str(pdf_path).lower().endswith(".pdf"):
             return None
 
-        text = normalize_ocr_compat_text(self._extract_embedded_pdf_text(pdf_path, max_pages=2)).replace("\xa0", " ")
+        text = normalize_ocr_compat_text(self._extract_embedded_pdf_text(pdf_path)).replace("\xa0", " ")
         if not text:
             return None
 
@@ -921,7 +998,7 @@ class InvoiceExtractor:
         if not date_match:
             return None
 
-        amount_value = self._extract_standard_invoice_total_amount(text, compact_lines)
+        amount_value = self._standard_einvoice_total(text, pdf_path)
         if not amount_value:
             return None
 
@@ -1040,7 +1117,7 @@ class InvoiceExtractor:
         return ""
 
     def _try_extract_generic_hotel_folio_from_pdf_text(self, pdf_path):
-        text = self._extract_embedded_pdf_text(pdf_path, max_pages=2).replace("\xa0", " ")
+        text = self._extract_embedded_pdf_text(pdf_path).replace("\xa0", " ")
         if not text:
             return None
         compact_text = re.sub(r"\s+", "", text).lower()
@@ -1145,7 +1222,7 @@ class InvoiceExtractor:
         if generic_result:
             return generic_result
 
-        text = self._extract_embedded_pdf_text(pdf_path, max_pages=2).replace("\xa0", " ")
+        text = self._extract_embedded_pdf_text(pdf_path).replace("\xa0", " ")
         if not text:
             return None
 
@@ -1203,7 +1280,7 @@ class InvoiceExtractor:
             return None
         if not str(pdf_path).lower().endswith(".pdf"):
             return None
-        text = self._extract_embedded_pdf_text(pdf_path, max_pages=2).replace("\xa0", " ")
+        text = self._extract_embedded_pdf_text(pdf_path).replace("\xa0", " ")
         if CANONICAL_MARKER not in text:
             return None
 
@@ -1235,6 +1312,82 @@ class InvoiceExtractor:
         if not result["Date"] or not result["Seller"] or not result["Amount"]:
             return None
         return result
+
+    def _local_pdf_parsers(self, abs_pdf_path, document_context=None):
+        """本地解析器按顺序排成一张表，预检与旧的一体化识别入口共用。"""
+        return (
+            (
+                "local_email_body_receipt_pdf",
+                "LOCAL_EMAIL_BODY_RECEIPT_PDF_FAST_PATH",
+                lambda: self._try_extract_email_body_receipt_from_pdf_text(abs_pdf_path),
+            ),
+            (
+                "local_rail_ticket_pdf",
+                "LOCAL_RAIL_TICKET_PDF_FAST_PATH",
+                lambda: self._try_extract_rail_ticket_from_pdf(abs_pdf_path),
+            ),
+            (
+                "local_foreign_invoice_pdf",
+                "LOCAL_FOREIGN_INVOICE_PDF_FAST_PATH",
+                lambda: self._try_extract_foreign_invoice_from_pdf_text(abs_pdf_path),
+            ),
+            (
+                "local_cits_gbt_pdf",
+                "LOCAL_CITS_GBT_PDF_FAST_PATH",
+                lambda: self._try_extract_cits_gbt_from_pdf_text(
+                    abs_pdf_path, document_context=document_context
+                ),
+            ),
+            (
+                "local_ride_itinerary_pdf",
+                "LOCAL_RIDE_ITINERARY_PDF_FAST_PATH",
+                lambda: self._try_extract_ride_itinerary_from_pdf_text(abs_pdf_path),
+            ),
+            (
+                "local_ihg_folio_pdf",
+                "LOCAL_IHG_FOLIO_PDF_FAST_PATH",
+                lambda: self._try_extract_ihg_folio_from_pdf_text(abs_pdf_path),
+            ),
+            (
+                "local_standard_einvoice_pdf",
+                "LOCAL_STANDARD_EINVOICE_PDF_FAST_PATH",
+                lambda: self._try_extract_standard_china_einvoice_from_pdf_text_v2(
+                    abs_pdf_path
+                )
+                or self._try_extract_standard_china_einvoice_from_pdf_text(abs_pdf_path),
+            ),
+            (
+                "local_didi_pdf",
+                "LOCAL_DIDI_PDF_FAST_PATH",
+                lambda: self._try_extract_didi_invoice_from_pdf_text(abs_pdf_path),
+            ),
+        )
+
+    @staticmethod
+    def _try_extract_rail_ticket_from_pdf(pdf_path):
+        if not str(pdf_path).lower().endswith(".pdf"):
+            return None
+        try:
+            with fitz.open(pdf_path) as doc:
+                text = "\n".join(
+                    page.get_text("text") or "" for page in list(doc)[:LOCAL_TEXT_MAX_PAGES]
+                )
+                return parse_rail_ticket(doc, text)
+        except Exception as exc:
+            logging.warning(f"Local rail ticket parser failed to read PDF: {type(exc).__name__}")
+            return None
+
+    @staticmethod
+    def _match_non_invoice_rule(pdf_path, document_context=None):
+        if not str(pdf_path).lower().endswith(".pdf"):
+            return None
+        try:
+            facts = read_pdf_facts(
+                pdf_path, document_context, max_pages=LOCAL_TEXT_MAX_PAGES
+            )
+        except Exception:
+            return None
+        return match_non_invoice_rule(facts)
 
     def probe_local_only(self, pdf_path, document_context=None):
         """Run deterministic extraction paths without touching the GLM runtime."""
@@ -1289,49 +1442,9 @@ class InvoiceExtractor:
             return LocalExtractionProbe(
                 "invalid", reason_code="LOCAL_DIRECT_INVOICE_XML_INVALID"
             )
-        probes = (
-            (
-                "local_email_body_receipt_pdf",
-                "LOCAL_EMAIL_BODY_RECEIPT_PDF_FAST_PATH",
-                lambda: self._try_extract_email_body_receipt_from_pdf_text(abs_pdf_path),
-            ),
-            (
-                "local_foreign_invoice_pdf",
-                "LOCAL_FOREIGN_INVOICE_PDF_FAST_PATH",
-                lambda: self._try_extract_foreign_invoice_from_pdf_text(abs_pdf_path),
-            ),
-            (
-                "local_cits_gbt_pdf",
-                "LOCAL_CITS_GBT_PDF_FAST_PATH",
-                lambda: self._try_extract_cits_gbt_from_pdf_text(
-                    abs_pdf_path, document_context=document_context
-                ),
-            ),
-            (
-                "local_ride_itinerary_pdf",
-                "LOCAL_RIDE_ITINERARY_PDF_FAST_PATH",
-                lambda: self._try_extract_ride_itinerary_from_pdf_text(abs_pdf_path),
-            ),
-            (
-                "local_ihg_folio_pdf",
-                "LOCAL_IHG_FOLIO_PDF_FAST_PATH",
-                lambda: self._try_extract_ihg_folio_from_pdf_text(abs_pdf_path),
-            ),
-            (
-                "local_standard_einvoice_pdf",
-                "LOCAL_STANDARD_EINVOICE_PDF_FAST_PATH",
-                lambda: self._try_extract_standard_china_einvoice_from_pdf_text_v2(
-                    abs_pdf_path
-                )
-                or self._try_extract_standard_china_einvoice_from_pdf_text(abs_pdf_path),
-            ),
-            (
-                "local_didi_pdf",
-                "LOCAL_DIDI_PDF_FAST_PATH",
-                lambda: self._try_extract_didi_invoice_from_pdf_text(abs_pdf_path),
-            ),
-        )
-        for engine, reason_code, probe in probes:
+        for engine, reason_code, probe in self._local_pdf_parsers(
+            abs_pdf_path, document_context
+        ):
             result = probe()
             if result:
                 return LocalExtractionProbe(
@@ -1344,6 +1457,11 @@ class InvoiceExtractor:
                     reason_code=reason_code,
                     engine=engine,
                 )
+        rule = self._match_non_invoice_rule(abs_pdf_path, document_context)
+        if rule is not None:
+            return LocalExtractionProbe(
+                "invalid", reason_code=rule.code, engine="non_invoice_rules"
+            )
         if os.path.getsize(abs_pdf_path) < 1000:
             return LocalExtractionProbe("invalid", reason_code="LOCAL_SOURCE_TOO_SMALL")
         return LocalExtractionProbe("needs_remote", reason_code="LOCAL_PROBE_UNRESOLVED")
@@ -1611,108 +1729,27 @@ class InvoiceExtractor:
             # 强制日志输出物理校验信息
             print(f">>> [物理校验] 绝对路径: {abs_pdf_path} | 真实字节: {actual_size}")
 
-            email_body_receipt_result = (
-                self._try_extract_email_body_receipt_from_pdf_text(abs_pdf_path)
+            local_parsers = (
+                self._local_pdf_parsers(abs_pdf_path, document_context)
                 if _allow_local_probe
-                else None
+                else ()
             )
-            if email_body_receipt_result:
-                email_body_receipt_result = _adapt_result(email_body_receipt_result)
-                extraction_trace["engine"] = "local_email_body_receipt_pdf"
-                extraction_trace["reason_code"] = "LOCAL_EMAIL_BODY_RECEIPT_PDF_FAST_PATH"
-                extraction_trace["result"] = copy.deepcopy(email_body_receipt_result)
-                timing_trace["local_email_body_receipt_pdf_ms"] = _elapsed_ms(run_started_at)
+            for engine, reason_code, parse in local_parsers:
+                local_result = parse()
+                if not local_result:
+                    continue
+                local_result = _adapt_result(local_result)
+                extraction_trace["engine"] = engine
+                extraction_trace["reason_code"] = reason_code
+                extraction_trace["result"] = copy.deepcopy(local_result)
+                timing_trace[f"{engine}_ms"] = _elapsed_ms(run_started_at)
                 _finalize_timing()
                 self.last_extraction_trace = copy.deepcopy(extraction_trace)
-                _print_success_summary(email_body_receipt_result)
-                return email_body_receipt_result
+                _print_success_summary(local_result)
+                return local_result
 
             if actual_size < 1000:
                 raise ValueError(f"文件大小异常: 仅 {actual_size} bytes，拒绝处理。")
-
-            foreign_invoice_result = (
-                self._try_extract_foreign_invoice_from_pdf_text(abs_pdf_path)
-                if _allow_local_probe
-                else None
-            )
-            if foreign_invoice_result:
-                foreign_invoice_result = _adapt_result(foreign_invoice_result)
-                extraction_trace["engine"] = "local_foreign_invoice_pdf"
-                extraction_trace["reason_code"] = "LOCAL_FOREIGN_INVOICE_PDF_FAST_PATH"
-                extraction_trace["result"] = copy.deepcopy(foreign_invoice_result)
-                timing_trace["local_foreign_invoice_pdf_ms"] = _elapsed_ms(run_started_at)
-                _finalize_timing()
-                self.last_extraction_trace = copy.deepcopy(extraction_trace)
-                _print_success_summary(foreign_invoice_result)
-                return foreign_invoice_result
-
-            cits_gbt_result = (
-                self._try_extract_cits_gbt_from_pdf_text(
-                    abs_pdf_path, document_context=document_context
-                )
-                if _allow_local_probe
-                else None
-            )
-            if cits_gbt_result:
-                cits_gbt_result = _adapt_result(cits_gbt_result)
-                extraction_trace["engine"] = "local_cits_gbt_pdf"
-                extraction_trace["reason_code"] = "LOCAL_CITS_GBT_PDF_FAST_PATH"
-                extraction_trace["result"] = copy.deepcopy(cits_gbt_result)
-                timing_trace["local_cits_gbt_pdf_ms"] = _elapsed_ms(run_started_at)
-                _finalize_timing()
-                self.last_extraction_trace = copy.deepcopy(extraction_trace)
-                _print_success_summary(cits_gbt_result)
-                return cits_gbt_result
-
-            ride_itinerary_result = (
-                self._try_extract_ride_itinerary_from_pdf_text(abs_pdf_path)
-                if _allow_local_probe
-                else None
-            )
-            if ride_itinerary_result:
-                ride_itinerary_result = _adapt_result(ride_itinerary_result)
-                extraction_trace["engine"] = "local_ride_itinerary_pdf"
-                extraction_trace["reason_code"] = "LOCAL_RIDE_ITINERARY_PDF_FAST_PATH"
-                extraction_trace["result"] = copy.deepcopy(ride_itinerary_result)
-                timing_trace["local_ride_itinerary_pdf_ms"] = _elapsed_ms(run_started_at)
-                _finalize_timing()
-                self.last_extraction_trace = copy.deepcopy(extraction_trace)
-                _print_success_summary(ride_itinerary_result)
-                return ride_itinerary_result
-
-            ihg_folio_result = (
-                self._try_extract_ihg_folio_from_pdf_text(abs_pdf_path)
-                if _allow_local_probe
-                else None
-            )
-            if ihg_folio_result:
-                ihg_folio_result = _adapt_result(ihg_folio_result)
-                extraction_trace["engine"] = "local_ihg_folio_pdf"
-                extraction_trace["reason_code"] = "LOCAL_IHG_FOLIO_PDF_FAST_PATH"
-                extraction_trace["result"] = copy.deepcopy(ihg_folio_result)
-                timing_trace["local_ihg_folio_pdf_ms"] = _elapsed_ms(run_started_at)
-                _finalize_timing()
-                self.last_extraction_trace = copy.deepcopy(extraction_trace)
-                _print_success_summary(ihg_folio_result)
-                return ihg_folio_result
-
-            local_standard_result = (
-                self._try_extract_standard_china_einvoice_from_pdf_text_v2(abs_pdf_path)
-                if _allow_local_probe
-                else None
-            )
-            if not local_standard_result and _allow_local_probe:
-                local_standard_result = self._try_extract_standard_china_einvoice_from_pdf_text(abs_pdf_path)
-            if local_standard_result:
-                local_standard_result = _adapt_result(local_standard_result)
-                extraction_trace["engine"] = "local_standard_einvoice_pdf"
-                extraction_trace["reason_code"] = "LOCAL_STANDARD_EINVOICE_PDF_FAST_PATH"
-                extraction_trace["result"] = copy.deepcopy(local_standard_result)
-                timing_trace["local_standard_pdf_ms"] = _elapsed_ms(run_started_at)
-                _finalize_timing()
-                self.last_extraction_trace = copy.deepcopy(extraction_trace)
-                _print_success_summary(local_standard_result)
-                return local_standard_result
 
             track_a_ocr_started_at = time.perf_counter()
             try:
