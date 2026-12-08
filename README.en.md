@@ -339,6 +339,8 @@ Licensed under the [Apache License 2.0](LICENSE). Commercial use, modification, 
 
 <div align="center">
 
+If InvoiceFlowAI saves you time on invoices, please consider giving the project a [Star](https://github.com/EthanYoQ/Invoice-Downloader). It is the most direct way to support an open-source author.
+
 Made with ❤️ by **EthanYoQ / Yong Qi**
 
 [Report Issues](https://github.com/EthanYoQ/Invoice-Downloader/issues) · [Zhipu AI Open Platform](https://open.bigmodel.cn/) · [163 Mailbox Help](https://help.mail.163.com/) · [QQ Mailbox Help](https://service.mail.qq.com/detail/0/339)
